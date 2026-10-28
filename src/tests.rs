@@ -1366,4 +1366,28 @@ mod structure {
         assert!(m.root().is_none());
         assert_eq!(M::from_root(None).len(), 0);
     }
+
+    #[test]
+    fn strong_count_counts_every_owner() {
+        let m: M = (0..1000).map(|i| (i, i)).collect();
+        assert_eq!(m.root().unwrap().strong_count(), 1);
+        let copy = m.clone();
+        assert_eq!(m.root().unwrap().strong_count(), 2);
+        let handle = m.root().unwrap().keep();
+        assert_eq!(m.root().unwrap().strong_count(), 3);
+        drop((copy, handle));
+        let (changed, _) = m.insert(5000, 0);
+        // the new version shares the subtree its insert did not touch
+        let shared = [m.root().unwrap().left(), m.root().unwrap().right()]
+            .into_iter()
+            .flatten()
+            .filter(|n| n.strong_count() > 1)
+            .count();
+        assert!(shared > 0);
+        drop(changed);
+        assert!([m.root().unwrap().left(), m.root().unwrap().right()]
+            .into_iter()
+            .flatten()
+            .all(|n| n.strong_count() == 1));
+    }
 }

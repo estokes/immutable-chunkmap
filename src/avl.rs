@@ -2079,6 +2079,12 @@ impl<'a, K: Ord + Clone, V: Clone, const SIZE: usize> NodeRef<'a, K, V, SIZE> {
         Arc::as_ptr(self.0.arc()) as *const () as usize
     }
 
+    /// How many owners the node has: the maps whose root it is, the
+    /// nodes it is a subtree of, and the handles that keep it.
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(self.0.arc())
+    }
+
     /// An owned reference to this node.
     pub fn keep(&self) -> NodeHandle<K, V, SIZE> {
         NodeHandle(self.0.clone())

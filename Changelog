@@ -1,3 +1,9 @@
+2.1.5
+
+* `NodeRef::strong_count`: how many owners a node has (maps whose root
+  it is, nodes it is a subtree of, handles), so a walk over values can
+  tell which nodes only it reaches
+
 2.1.4
 
 * expose the tree's structure for codecs that preserve sharing:
