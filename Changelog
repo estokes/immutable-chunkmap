@@ -1,3 +1,11 @@
+2.1.6
+
+* `insert_many`, `update_many` and `from_iter` took their sorted input a
+  chunk at a time off the front of a `Vec`, which moved the rest of it
+  down at every chunk: a bulk build was quadratic in its input. They
+  take the chunks off an iterator now. 1.6M entries into a map of
+  32-entry chunks build in 42 ms where they took 7.8 s
+
 2.1.5
 
 * `NodeRef::strong_count`: how many owners a node has (maps whose root

@@ -1594,14 +1594,16 @@ where
             let mut v = elts.into_iter().collect::<Vec<(Q, D)>>();
             v.sort_by(|(ref k0, _), (ref k1, _)| k0.cmp(k1));
             v.dedup_by(|t0, t1| t0.0 == t1.0);
-            v
+            v.into_iter()
         };
         let mut t = self.clone();
-        while elts.len() > 0 {
-            let chunk = elts.drain(0..min(SIZE, elts.len())).collect::<Vec<_>>();
+        loop {
+            let chunk = elts.by_ref().take(SIZE).collect::<Vec<_>>();
+            if chunk.is_empty() {
+                break t;
+            }
             t = t.update_chunk(chunk, f)
         }
-        t
     }
 
     pub(crate) fn insert_many<E: IntoIterator<Item = (K, V)>>(&self, elts: E) -> Self {
