@@ -7,7 +7,6 @@ use core::{
     cmp::Ordering,
     fmt::Debug,
     hash::Hash,
-    i32,
     iter::{FromIterator, IntoIterator},
     ops::Bound::{Excluded, Included},
 };
@@ -1379,14 +1378,14 @@ mod structure {
         let (changed, _) = m.insert(5000, 0);
         // the new version shares the subtree its insert did not touch
         let shared = [m.root().unwrap().left(), m.root().unwrap().right()]
-            .into_iter()
+            .iter()
             .flatten()
             .filter(|n| n.strong_count() > 1)
             .count();
         assert!(shared > 0);
         drop(changed);
         assert!([m.root().unwrap().left(), m.root().unwrap().right()]
-            .into_iter()
+            .iter()
             .flatten()
             .all(|n| n.strong_count() == 1));
     }

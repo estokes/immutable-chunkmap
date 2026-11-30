@@ -21,7 +21,7 @@ debug = false
 default = []
 serde = ["dep:serde"]
 rayon = ["dep:rayon"]
-pool = ["dep:poolshark", "dep:fxhash"]
+pool = ["dep:poolshark"]
 
 [dependencies]
 arrayvec = { version = "0.7", default-features = false }
@@ -29,7 +29,6 @@ serde = { version = "1", default-features = false, features = [
     "alloc",
 ], optional = true }
 rayon = { version = "1", optional = true }
-fxhash = { version = "0.2", optional = true }
 poolshark = { version = "0.2.0", path = "../poolshark", optional = true }
 
 [dev-dependencies]
