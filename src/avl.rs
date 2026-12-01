@@ -683,6 +683,23 @@ where
     }
 }
 
+// CR claude for claude: [perf/low] A range's walk compares every element it yields
+// with both bounds. `Iter::next` calls `below_ubound(k)` and `above_lbound(k)` for
+// each key, `next_back` the same two the other way round, and `IterMut` has the same
+// four checks. In a forward walk the lower bound can refuse only before the first
+// element it admits: every later key is greater. The same holds for the upper bound
+// in `next_back`. So one of the two comparisons an element answers a question that is
+// already settled. Walking a million entries of a chunk-32 map (release, pinned, ns
+// an element) through `into_iter()`, through a range with a lower bound, and through
+// one with both bounds: `u64` keys 1.6, 1.8, 2.2; `String` keys 1.4, 5.7, 6.2;
+// `netidx_value::Value` keys 1.9, 4.4, 5.8. Graphix's forked map loops read each
+// chunk through `range((Included(key), Unbounded))`, so they pay it an entry. Fix:
+// record that the near bound was passed (set at the first element `above_lbound`
+// admits in `next`, the first `below_ubound` admits in `next_back`) and skip that
+// check from then on. The far bound could be asked once a chunk, of the chunk's
+// last key (`any_elts_below_ubound` already asks its first), and of each element
+// only in the chunk that straddles it. Measured with a scratch program timing the
+// three walks; found by reading `next`, not by a profile of it. (iter-bounds-01)
 impl<'a, R, Q, K, V, const SIZE: usize> Iterator for Iter<'a, R, Q, K, V, SIZE>
 where
     Q: Ord + ?Sized,
