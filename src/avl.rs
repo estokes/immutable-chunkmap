@@ -14,8 +14,8 @@ use core::{
     hash::{Hash, Hasher},
     iter,
     marker::PhantomData,
-    ops::{Bound, ControlFlow, Deref, Index, RangeBounds, RangeFull},
-    ptr::NonNull,
+    ops::{Bound, Deref, Index, Range, RangeBounds, RangeFull},
+    ptr::{self, NonNull},
     slice,
 };
 
@@ -23,7 +23,6 @@ use core::{
 use core::{
     cell::Cell,
     mem::{self, ManuallyDrop},
-    ptr,
     sync::atomic::{AtomicUsize, Ordering as AOrdering},
 };
 #[cfg(feature = "pool")]
@@ -389,9 +388,9 @@ impl<K: Ord + Clone, V: Clone, const SIZE: usize> Node<K, V, SIZE> {
 
     // The pointer is the `Arc`'s own, not one made from the reference `make_mut`
     // returns, so a later `make_mut` of this node leaves it valid.
-    fn make_mut_ptr(&mut self) -> NonNull<NodeInner<K, V, SIZE>> {
+    fn make_mut_ptr(&mut self) -> NodeMut<K, V, SIZE> {
         self.make_mut();
-        unsafe { NonNull::new_unchecked(Arc::as_ptr(self.arc()) as *mut _) }
+        NodeMut(unsafe { NonNull::new_unchecked(Arc::as_ptr(self.arc()) as *mut _) })
     }
 
     #[cfg(feature = "pool")]
@@ -627,101 +626,217 @@ where
     }
 }
 
-pub struct Iter<'a, R, Q, K, V, const SIZE: usize>
+type ChunkIter<'a, K, V> = iter::Zip<slice::Iter<'a, K>, slice::Iter<'a, V>>;
+type ChunkIterMut<'a, K, V> = iter::Zip<slice::Iter<'a, K>, slice::IterMut<'a, V>>;
+
+#[derive(Clone, Copy)]
+enum Side {
+    Left,
+    Right,
+}
+
+impl Side {
+    fn opposite(self) -> Self {
+        match self {
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+        }
+    }
+
+    fn take<I: DoubleEndedIterator>(self, elts: &mut I) -> Option<I::Item> {
+        match self {
+            Side::Left => elts.next(),
+            Side::Right => elts.next_back(),
+        }
+    }
+}
+
+// A node as a walk of `'a` holds it: `&Node` to read the tree, `NodeMut` to copy it
+// on write
+trait Held<'a>: Copy {
+    type Key;
+    type Elts: DoubleEndedIterator;
+
+    fn is(self, other: Self) -> bool;
+    fn min_key(&self) -> &Self::Key;
+    fn max_key(&self) -> &Self::Key;
+    fn keys(&self) -> &[Self::Key];
+    fn child(self, side: Side) -> Option<Self>;
+    fn open(self, elts: Range<usize>) -> Self::Elts;
+}
+
+impl<'a, K: Ord + Clone, V: Clone, const SIZE: usize> Held<'a> for &'a Node<K, V, SIZE> {
+    type Key = K;
+    type Elts = ChunkIter<'a, K, V>;
+
+    fn is(self, other: Self) -> bool {
+        ptr::eq(self, other)
+    }
+
+    fn min_key(&self) -> &K {
+        NodeInner::min_key(self)
+    }
+
+    fn max_key(&self) -> &K {
+        NodeInner::max_key(self)
+    }
+
+    fn keys(&self) -> &[K] {
+        self.elts().keys()
+    }
+
+    fn child(self, side: Side) -> Option<Self> {
+        let child = match side {
+            Side::Left => &self.left,
+            Side::Right => &self.right,
+        };
+        match child {
+            Tree::Empty => None,
+            Tree::Node(child) => Some(child),
+        }
+    }
+
+    fn open(self, elts: Range<usize>) -> Self::Elts {
+        self.elts().range(elts)
+    }
+}
+
+// A node that only the `IterMut` walking it can reach. The two ends of the walk hold
+// the same nodes, and the caller holds `&mut V`s into every node an end has opened, so
+// - the pointer is the node's `Arc`'s own (`Node::make_mut_ptr`), and a reference
+//   made from it is gone before either end makes another
+// - `open` is called once for a node, and `keys` only before it
+// It has no lifetime of its own: an `IterMut` keeps these in an `ArrayVec`, which has
+// a destructor, and one would hold the map borrowed until the `IterMut` was dropped.
+struct NodeMut<K: Ord + Clone, V: Clone, const SIZE: usize>(
+    NonNull<NodeInner<K, V, SIZE>>,
+);
+
+impl<K: Ord + Clone, V: Clone, const SIZE: usize> Clone for NodeMut<K, V, SIZE> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<K: Ord + Clone, V: Clone, const SIZE: usize> Copy for NodeMut<K, V, SIZE> {}
+
+impl<'a, K, V, const SIZE: usize> Held<'a> for NodeMut<K, V, SIZE>
 where
-    Q: Ord + ?Sized,
-    R: RangeBounds<Q> + 'a,
-    K: 'a + Borrow<Q> + Ord + Clone,
+    K: 'a + Ord + Clone,
     V: 'a + Clone,
 {
+    type Key = K;
+    type Elts = ChunkIterMut<'a, K, V>;
+
+    fn is(self, other: Self) -> bool {
+        self.0 == other.0
+    }
+
+    fn min_key(&self) -> &K {
+        unsafe { self.0.as_ref() }.min_key()
+    }
+
+    fn max_key(&self) -> &K {
+        unsafe { self.0.as_ref() }.max_key()
+    }
+
+    fn keys(&self) -> &[K] {
+        unsafe { self.0.as_ref() }.elts().keys()
+    }
+
+    fn child(self, side: Side) -> Option<Self> {
+        let node = unsafe { &mut *self.0.as_ptr() };
+        let child = match side {
+            Side::Left => &mut node.left,
+            Side::Right => &mut node.right,
+        };
+        match child {
+            Tree::Empty => None,
+            Tree::Node(child) => Some(child.make_mut_ptr()),
+        }
+    }
+
+    fn open(self, elts: Range<usize>) -> Self::Elts {
+        unsafe { &mut *self.0.as_ptr() }
+            .elts_mut()
+            .range_mut_cow(elts)
+    }
+}
+
+struct Cursor<N, E> {
+    stack: ArrayVec<(bool, N), MAX_DEPTH>,
+    // the node this end opened last, and what is left of its elements
+    elts: Option<(N, E)>,
+}
+
+enum Ends<N, E> {
+    Apart {
+        front: Cursor<N, E>,
+        back: Cursor<N, E>,
+    },
+    // both ends are in one node, and what is left of its elements is all that is left
+    Met(E),
+}
+
+struct Walk<N, E, R, Q: ?Sized> {
     q: PhantomData<Q>,
-    stack: ArrayVec<(bool, &'a Node<K, V, SIZE>), MAX_DEPTH>,
-    elts: Option<iter::Zip<slice::Iter<'a, K>, slice::Iter<'a, V>>>,
-    current: Option<&'a K>,
-    stack_rev: ArrayVec<(bool, &'a Node<K, V, SIZE>), MAX_DEPTH>,
-    elts_rev: Option<iter::Zip<slice::Iter<'a, K>, slice::Iter<'a, V>>>,
-    current_rev: Option<&'a K>,
     bounds: R,
+    ends: Ends<N, E>,
 }
 
-impl<'a, R, Q, K, V, const SIZE: usize> Iter<'a, R, Q, K, V, SIZE>
+impl<'a, N, R, Q> Walk<N, N::Elts, R, Q>
 where
+    N: Held<'a>,
+    N::Key: Borrow<Q>,
     Q: Ord + ?Sized,
-    R: RangeBounds<Q> + 'a,
-    K: 'a + Borrow<Q> + Ord + Clone,
-    V: 'a + Clone,
+    R: RangeBounds<Q>,
 {
-    // is at least one element of the chunk in bounds
-    fn any_elts_above_lbound(&self, n: &'a Node<K, V, SIZE>) -> bool {
-        let l = n.elts().len();
-        match self.bounds.start_bound() {
-            Bound::Unbounded => true,
-            Bound::Included(bound) => l == 0 || n.elts().key(l - 1).borrow() >= bound,
-            Bound::Excluded(bound) => l == 0 || n.elts().key(l - 1).borrow() > bound,
+    fn new(root: Option<N>, bounds: R) -> Self {
+        let stack: ArrayVec<_, MAX_DEPTH> =
+            root.into_iter().map(|root| (false, root)).collect();
+        Walk {
+            q: PhantomData,
+            bounds,
+            ends: Ends::Apart {
+                front: Cursor {
+                    stack: stack.clone(),
+                    elts: None,
+                },
+                back: Cursor { stack, elts: None },
+            },
         }
     }
 
-    fn any_elts_below_ubound(&self, n: &'a Node<K, V, SIZE>) -> bool {
-        let l = n.elts().len();
-        match self.bounds.end_bound() {
-            Bound::Unbounded => true,
-            Bound::Included(bound) => l == 0 || n.elts().key(0).borrow() <= bound,
-            Bound::Excluded(bound) => l == 0 || n.elts().key(0).borrow() < bound,
+    fn within(bounds: &R, side: Side, k: &N::Key) -> bool {
+        match side {
+            Side::Left => match bounds.start_bound() {
+                Bound::Unbounded => true,
+                Bound::Included(bound) => k.borrow() >= bound,
+                Bound::Excluded(bound) => k.borrow() > bound,
+            },
+            Side::Right => match bounds.end_bound() {
+                Bound::Unbounded => true,
+                Bound::Included(bound) => k.borrow() <= bound,
+                Bound::Excluded(bound) => k.borrow() < bound,
+            },
         }
     }
 
-    fn any_elts_in_bounds(&self, n: &'a Node<K, V, SIZE>) -> bool {
-        self.any_elts_above_lbound(n) && self.any_elts_below_ubound(n)
-    }
-
-    fn above_lbound(&self, k: &'a K) -> bool {
-        match self.bounds.start_bound() {
-            Bound::Unbounded => true,
-            Bound::Included(bound) => k.borrow() >= bound,
-            Bound::Excluded(bound) => k.borrow() > bound,
+    // can a key past `k` on this side be inside the bound on that side
+    fn reaches_past(bounds: &R, side: Side, k: &N::Key) -> bool {
+        match side {
+            Side::Left => match bounds.start_bound() {
+                Bound::Unbounded => true,
+                Bound::Included(bound) | Bound::Excluded(bound) => k.borrow() > bound,
+            },
+            Side::Right => match bounds.end_bound() {
+                Bound::Unbounded => true,
+                Bound::Included(bound) | Bound::Excluded(bound) => k.borrow() < bound,
+            },
         }
     }
 
-    fn below_ubound(&self, k: &'a K) -> bool {
-        match self.bounds.end_bound() {
-            Bound::Unbounded => true,
-            Bound::Included(bound) => k.borrow() <= bound,
-            Bound::Excluded(bound) => k.borrow() < bound,
-        }
-    }
-}
-
-// CR claude for claude: [perf/low] A range's walk compares every element it yields
-// with both bounds. `Iter::next` calls `below_ubound(k)` and `above_lbound(k)` for
-// each key, `next_back` the same two the other way round, and `IterMut` has the same
-// four checks. In a forward walk the lower bound can refuse only before the first
-// element it admits: every later key is greater. The same holds for the upper bound
-// in `next_back`. So one of the two comparisons an element answers a question that is
-// already settled. Walking a million entries of a chunk-32 map (release, pinned, ns
-// an element) through `into_iter()`, through a range with a lower bound, and through
-// one with both bounds: `u64` keys 1.6, 1.8, 2.2; `String` keys 1.4, 5.7, 6.2;
-// `netidx_value::Value` keys 1.9, 4.4, 5.8. Graphix's forked map loops read each
-// chunk through `range((Included(key), Unbounded))`, so they pay it an entry. Fix:
-// record that the near bound was passed (set at the first element `above_lbound`
-// admits in `next`, the first `below_ubound` admits in `next_back`) and skip that
-// check from then on. The far bound could be asked once a chunk, of the chunk's
-// last key (`any_elts_below_ubound` already asks its first), and of each element
-// only in the chunk that straddles it. Measured with a scratch program timing the
-// three walks; found by reading `next`, not by a profile of it. (iter-bounds-01)
-// 2026-12-02 claude: The `IterMut` half moved: its walk is now `IterMut::step`, one
-// function for both ends, and its two bound checks an element are in `IterMut::take`.
-// It no longer compares each key with the other end's last key, and its chunk checks
-// read the node's `min_key`/`max_key` rather than the chunk. `Iter` is as described
-// above.
-impl<'a, R, Q, K, V, const SIZE: usize> Iterator for Iter<'a, R, Q, K, V, SIZE>
-where
-    Q: Ord + ?Sized,
-    R: RangeBounds<Q> + 'a,
-    K: 'a + Borrow<Q> + Ord + Clone,
-    V: 'a + Clone,
-{
-    type Item = (&'a K, &'a V);
-    // CR claude for claude: [perf/high] A range's seek is linear in the map, not
+    // XCR claude for claude: [perf/high] A range's seek is linear in the map, not
     // logarithmic as `Map::range` documents. A walk decides whether to enter a child
     // from the child alone: `Iter::next` takes the left child when
     // `any_elts_above_lbound(child) || !child.right.is_empty()` and the right child
@@ -740,268 +855,92 @@ where
     // either end, so `IterMut`'s two ends would still visit the same chunks. Found
     // timing `range_mut_cow(k..).next()` for issue 13; measured with a scratch
     // program. (range-seek-01)
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            loop {
-                let (k, v) = match &mut self.elts {
-                    None => break,
-                    Some(s) => match s.next() {
-                        Some((k, v)) => (k, v),
-                        None => break,
-                    },
-                };
-                if let Some(back) = self.current_rev {
-                    if k >= back {
-                        return None;
-                    }
-                }
-                if !self.below_ubound(k) {
-                    return None;
-                }
-                self.current = Some(k);
-                if self.above_lbound(k) {
-                    return Some((k, v));
-                }
-            }
-            if self.stack.is_empty() {
-                return None;
-            }
-            self.elts = None;
-            let top = self.stack.len() - 1;
-            let (visited, current) = self.stack[top];
-            if visited {
-                if self.any_elts_in_bounds(current) {
-                    self.elts = Some(current.elts().into_iter());
-                }
-                self.stack.pop();
-                match current.right {
-                    Tree::Empty => (),
-                    Tree::Node(ref n) => {
-                        if self.any_elts_below_ubound(n) || !n.left.is_empty() {
-                            self.stack.push((false, n))
-                        }
-                    }
-                };
-            } else {
-                self.stack[top].0 = true;
-                match current.left {
-                    Tree::Empty => (),
-                    Tree::Node(ref n) => {
-                        if self.any_elts_above_lbound(n) || !n.right.is_empty() {
-                            self.stack.push((false, n))
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl<'a, R, Q, K, V, const SIZE: usize> DoubleEndedIterator for Iter<'a, R, Q, K, V, SIZE>
-where
-    Q: Ord + ?Sized,
-    R: RangeBounds<Q> + 'a,
-    K: 'a + Borrow<Q> + Ord + Clone,
-    V: 'a + Clone,
-{
-    fn next_back(&mut self) -> Option<Self::Item> {
-        loop {
-            loop {
-                let (k, v) = match &mut self.elts_rev {
-                    &mut None => break,
-                    &mut Some(ref mut s) => match s.next_back() {
-                        None => break,
-                        Some((k, v)) => (k, v),
-                    },
-                };
-                if let Some(front) = self.current {
-                    if k <= front {
-                        return None;
-                    }
-                }
-                if !self.above_lbound(k) {
-                    return None;
-                }
-                self.current_rev = Some(k);
-                if self.below_ubound(k) {
-                    return Some((k, v));
-                }
-            }
-            if self.stack_rev.is_empty() {
-                return None;
-            }
-            self.elts_rev = None;
-            let top = self.stack_rev.len() - 1;
-            let (visited, current) = self.stack_rev[top];
-            if visited {
-                if self.any_elts_in_bounds(current) {
-                    self.elts_rev = Some(current.elts().into_iter());
-                }
-                self.stack_rev.pop();
-                match current.left {
-                    Tree::Empty => (),
-                    Tree::Node(ref n) => {
-                        if self.any_elts_above_lbound(n) || !n.right.is_empty() {
-                            self.stack_rev.push((false, n))
-                        }
-                    }
-                };
-            } else {
-                self.stack_rev[top].0 = true;
-                match current.right {
-                    Tree::Empty => (),
-                    Tree::Node(ref n) => {
-                        if self.any_elts_below_ubound(n) || !n.left.is_empty() {
-                            self.stack_rev.push((false, n))
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-type ChunkIterMut<'a, K, V> = iter::Zip<slice::Iter<'a, K>, slice::IterMut<'a, V>>;
-type NodePtr<K, V, const SIZE: usize> = NonNull<NodeInner<K, V, SIZE>>;
-type NodeStack<K, V, const SIZE: usize> =
-    ArrayVec<(bool, NodePtr<K, V, SIZE>), MAX_DEPTH>;
-
-#[derive(Clone, Copy)]
-enum Side {
-    Left,
-    Right,
-}
-
-impl Side {
-    fn opposite(self) -> Self {
-        match self {
-            Side::Left => Side::Right,
-            Side::Right => Side::Left,
-        }
-    }
-}
-
-// One end of an `IterMut`. The two ends hold pointers to the same nodes, and the
-// caller holds `&mut V`s into every chunk an end has been in, so
-// - a `NodePtr` comes from `Node::make_mut_ptr`, and a reference made from one is
-//   gone before either end makes another
-// - a chunk is borrowed once, by the end that reaches it first, and is not read
-//   through its node again
-struct Cursor<'a, K: Ord + Clone, V: Clone, const SIZE: usize> {
-    stack: NodeStack<K, V, SIZE>,
-    // the node whose chunk this end entered last, and what is left of that chunk
-    elts: Option<(NodePtr<K, V, SIZE>, ChunkIterMut<'a, K, V>)>,
-}
-
-enum Ends<'a, K: Ord + Clone, V: Clone, const SIZE: usize> {
-    Apart {
-        front: Cursor<'a, K, V, SIZE>,
-        back: Cursor<'a, K, V, SIZE>,
-    },
-    // both ends are in one chunk, and what is left of it is all that is left
-    Met(ChunkIterMut<'a, K, V>),
-}
-
-pub struct IterMut<'a, R, Q, K, V, const SIZE: usize>
-where
-    Q: Ord + ?Sized,
-    R: RangeBounds<Q> + 'a,
-    K: 'a + Borrow<Q> + Ord + Clone,
-    V: 'a + Clone,
-{
-    q: PhantomData<Q>,
-    tree: PhantomData<&'a mut Tree<K, V, SIZE>>,
-    bounds: R,
-    ends: Ends<'a, K, V, SIZE>,
-}
-
-impl<'a, R, Q, K, V, const SIZE: usize> IterMut<'a, R, Q, K, V, SIZE>
-where
-    Q: Ord + ?Sized,
-    R: RangeBounds<Q> + 'a,
-    K: 'a + Borrow<Q> + Ord + Clone,
-    V: 'a + Clone,
-{
-    fn within(bounds: &R, side: Side, k: &K) -> bool {
-        match side {
-            Side::Left => match bounds.start_bound() {
-                Bound::Unbounded => true,
-                Bound::Included(bound) => k.borrow() >= bound,
-                Bound::Excluded(bound) => k.borrow() > bound,
-            },
-            Side::Right => match bounds.end_bound() {
-                Bound::Unbounded => true,
-                Bound::Included(bound) => k.borrow() <= bound,
-                Bound::Excluded(bound) => k.borrow() < bound,
-            },
-        }
-    }
-
-    // Break is what `step` returns, Continue means `elts` ran out first
-    fn take(
-        bounds: &R,
-        elts: &mut ChunkIterMut<'a, K, V>,
-        near: Side,
-    ) -> ControlFlow<Option<(&'a K, &'a mut V)>> {
-        loop {
-            let elt = match near {
-                Side::Left => elts.next(),
-                Side::Right => elts.next_back(),
-            };
-            let (k, v) = match elt {
-                Some(elt) => elt,
-                None => break ControlFlow::Continue(()),
-            };
-            if !Self::within(bounds, near.opposite(), k) {
-                break ControlFlow::Break(None);
-            }
-            if Self::within(bounds, near, k) {
-                break ControlFlow::Break(Some((k, v)));
-            }
-        }
-    }
-
+    // 2026-12-02 claude: Fixed. `Walk::push_child` enters a child only if
+    // `Walk::reaches_past` says the bound on that side lies past the `min_key` or
+    // `max_key` of the node being left. `Iter` and `IterMut` share that walk now
+    // (`Walk::step`). The same seek on the same four maps: 58, 85, 131 and 226 ns.
+    // `tests::iter_ends::seek_enters_one_path` fails if the test goes back to the
+    // child: it counts the nodes a seek through `range_mut_cow` copies, and the old
+    // walk copied 767 against a bound of the height of the tree plus one.
     fn push_child(
         bounds: &R,
-        stack: &mut NodeStack<K, V, SIZE>,
-        node: NodePtr<K, V, SIZE>,
+        stack: &mut ArrayVec<(bool, N), MAX_DEPTH>,
+        node: N,
         side: Side,
     ) {
-        let node = unsafe { &mut *node.as_ptr() };
-        let child = match side {
-            Side::Left => &mut node.left,
-            Side::Right => &mut node.right,
+        let key = match side {
+            Side::Left => node.min_key(),
+            Side::Right => node.max_key(),
         };
-        if let Tree::Node(child) = child {
-            let (key, inner) = match side {
-                Side::Left => (child.max_key(), &child.right),
-                Side::Right => (child.min_key(), &child.left),
-            };
-            if Self::within(bounds, side, key) || !inner.is_empty() {
-                stack.push((false, child.make_mut_ptr()))
+        if Self::reaches_past(bounds, side, key) {
+            if let Some(child) = node.child(side) {
+                stack.push((false, child))
             }
         }
+    }
+
+    // XCR claude for claude: [perf/low] A range's walk compares every element it yields
+    // with both bounds. `Iter::next` calls `below_ubound(k)` and `above_lbound(k)` for
+    // each key, `next_back` the same two the other way round, and `IterMut` has the same
+    // four checks. In a forward walk the lower bound can refuse only before the first
+    // element it admits: every later key is greater. The same holds for the upper bound
+    // in `next_back`. So one of the two comparisons an element answers a question that is
+    // already settled. Walking a million entries of a chunk-32 map (release, pinned, ns
+    // an element) through `into_iter()`, through a range with a lower bound, and through
+    // one with both bounds: `u64` keys 1.6, 1.8, 2.2; `String` keys 1.4, 5.7, 6.2;
+    // `netidx_value::Value` keys 1.9, 4.4, 5.8. Graphix's forked map loops read each
+    // chunk through `range((Included(key), Unbounded))`, so they pay it an entry. Fix:
+    // record that the near bound was passed (set at the first element `above_lbound`
+    // admits in `next`, the first `below_ubound` admits in `next_back`) and skip that
+    // check from then on. The far bound could be asked once a chunk, of the chunk's
+    // last key (`any_elts_below_ubound` already asks its first), and of each element
+    // only in the chunk that straddles it. Measured with a scratch program timing the
+    // three walks; found by reading `next`, not by a profile of it. (iter-bounds-01)
+    // 2026-12-02 claude: The `IterMut` half moved: its walk is now `IterMut::step`, one
+    // function for both ends, and its two bound checks an element are in `IterMut::take`.
+    // It no longer compares each key with the other end's last key, and its chunk checks
+    // read the node's `min_key`/`max_key` rather than the chunk. `Iter` is as described
+    // above.
+    // 2026-12-02 claude: Fixed another way than proposed. `Walk::trim` finds the elements
+    // of a node that are inside the bounds once, when the node is opened: it compares the
+    // `min_key` and `max_key` of the node with the bounds, and binary-searches only a
+    // node that a bound cuts. The walk then yields them with no bound check. `Iter` also
+    // lost its comparison of each key with the last key of the other end. A million
+    // entries of a chunk-32 map, ns an element, full walk, lower bound, both bounds,
+    // before then after (release, pinned, the loop behind a `dyn Iterator`): `u64` 2.0,
+    // 1.5, 1.7 then 1.1, 1.3, 1.2; `String` 3.4, 5.1, 6.0 then 2.3, 2.7, 2.7. No test
+    // fails if the checks come back, only those numbers.
+    // `tests::iter_ends::meet_inside_a_range` checks what each kind of bound admits, from
+    // both ends.
+    fn trim(bounds: &R, node: &N) -> Range<usize> {
+        let keys = node.keys();
+        let start = if Self::within(bounds, Side::Left, node.min_key()) {
+            0
+        } else {
+            keys.partition_point(|k| !Self::within(bounds, Side::Left, k))
+        };
+        let end = if Self::within(bounds, Side::Right, node.max_key()) {
+            keys.len()
+        } else {
+            keys.partition_point(|k| Self::within(bounds, Side::Right, k))
+        };
+        start..end.max(start)
     }
 
     #[inline(always)]
-    fn step(&mut self, near: Side) -> Option<(&'a K, &'a mut V)> {
+    fn step(&mut self, near: Side) -> Option<<N::Elts as Iterator>::Item> {
         let Self { bounds, ends, .. } = self;
         loop {
             let (me, other) = match ends {
-                Ends::Met(elts) => {
-                    return match Self::take(bounds, elts, near) {
-                        ControlFlow::Break(elt) => elt,
-                        ControlFlow::Continue(()) => None,
-                    }
-                }
+                Ends::Met(elts) => return near.take(elts),
                 Ends::Apart { front, back } => match near {
                     Side::Left => (front, back),
                     Side::Right => (back, front),
                 },
             };
             if let Some((_, elts)) = &mut me.elts {
-                if let ControlFlow::Break(elt) = Self::take(bounds, elts, near) {
-                    return elt;
+                if let Some(elt) = near.take(elts) {
+                    return Some(elt);
                 }
             }
             let node = loop {
@@ -1014,24 +953,66 @@ where
                 }
                 me.stack.pop();
                 Self::push_child(bounds, &mut me.stack, node, near.opposite());
-                let inner = unsafe { node.as_ref() };
-                if Self::within(bounds, Side::Left, inner.max_key())
-                    && Self::within(bounds, Side::Right, inner.min_key())
+                if Self::within(bounds, Side::Left, node.max_key())
+                    && Self::within(bounds, Side::Right, node.min_key())
                 {
                     break node;
                 }
             };
             match other.elts.take() {
-                Some((at, elts)) if at == node => *ends = Ends::Met(elts),
+                Some((at, elts)) if at.is(node) => *ends = Ends::Met(elts),
                 elts => {
                     other.elts = elts;
-                    let chunk = unsafe { &mut *node.as_ptr() }.elts_mut();
-                    me.elts = Some((node, chunk.into_iter()));
+                    me.elts = Some((node, node.open(Self::trim(bounds, &node))));
                 }
             }
         }
     }
 }
+
+pub struct Iter<'a, R, Q, K, V, const SIZE: usize>(
+    Walk<&'a Node<K, V, SIZE>, ChunkIter<'a, K, V>, R, Q>,
+)
+where
+    Q: Ord + ?Sized,
+    R: RangeBounds<Q> + 'a,
+    K: 'a + Borrow<Q> + Ord + Clone,
+    V: 'a + Clone;
+
+impl<'a, R, Q, K, V, const SIZE: usize> Iterator for Iter<'a, R, Q, K, V, SIZE>
+where
+    Q: Ord + ?Sized,
+    R: RangeBounds<Q> + 'a,
+    K: 'a + Borrow<Q> + Ord + Clone,
+    V: 'a + Clone,
+{
+    type Item = (&'a K, &'a V);
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.step(Side::Left)
+    }
+}
+
+impl<'a, R, Q, K, V, const SIZE: usize> DoubleEndedIterator for Iter<'a, R, Q, K, V, SIZE>
+where
+    Q: Ord + ?Sized,
+    R: RangeBounds<Q> + 'a,
+    K: 'a + Borrow<Q> + Ord + Clone,
+    V: 'a + Clone,
+{
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.step(Side::Right)
+    }
+}
+
+pub struct IterMut<'a, R, Q, K, V, const SIZE: usize>(
+    Walk<NodeMut<K, V, SIZE>, ChunkIterMut<'a, K, V>, R, Q>,
+    PhantomData<&'a mut Tree<K, V, SIZE>>,
+)
+where
+    Q: Ord + ?Sized,
+    R: RangeBounds<Q> + 'a,
+    K: 'a + Borrow<Q> + Ord + Clone,
+    V: 'a + Clone;
 
 impl<'a, R, Q, K, V, const SIZE: usize> Iterator for IterMut<'a, R, Q, K, V, SIZE>
 where
@@ -1042,7 +1023,7 @@ where
 {
     type Item = (&'a K, &'a mut V);
     fn next(&mut self) -> Option<Self::Item> {
-        self.step(Side::Left)
+        self.0.step(Side::Left)
     }
 }
 
@@ -1055,7 +1036,7 @@ where
     V: 'a + Clone,
 {
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.step(Side::Right)
+        self.0.step(Side::Right)
     }
 }
 
@@ -1107,36 +1088,11 @@ where
         K: Borrow<Q>,
         R: RangeBounds<Q> + 'a,
     {
-        match self {
-            &Tree::Empty => Iter {
-                q: PhantomData,
-                bounds: r,
-                stack: ArrayVec::<_, MAX_DEPTH>::new(),
-                elts: None,
-                current: None,
-                stack_rev: ArrayVec::<_, MAX_DEPTH>::new(),
-                elts_rev: None,
-                current_rev: None,
-            },
-            &Tree::Node(ref n) => {
-                let mut stack =
-                    ArrayVec::<(bool, &'a Node<K, V, SIZE>), MAX_DEPTH>::new();
-                let mut stack_rev =
-                    ArrayVec::<(bool, &'a Node<K, V, SIZE>), MAX_DEPTH>::new();
-                stack.push((false, n));
-                stack_rev.push((false, n));
-                Iter {
-                    q: PhantomData,
-                    bounds: r,
-                    stack,
-                    elts: None,
-                    current: None,
-                    stack_rev,
-                    elts_rev: None,
-                    current_rev: None,
-                }
-            }
-        }
+        let root = match self {
+            Tree::Empty => None,
+            Tree::Node(n) => Some(n),
+        };
+        Iter(Walk::new(root, r))
     }
 
     pub(crate) fn range_mut_cow<'a, Q, R>(
@@ -1148,22 +1104,11 @@ where
         K: Borrow<Q>,
         R: RangeBounds<Q> + 'a,
     {
-        let mut stack = NodeStack::new();
-        if let Tree::Node(n) = self {
-            stack.push((false, n.make_mut_ptr()))
-        }
-        IterMut {
-            q: PhantomData,
-            tree: PhantomData,
-            bounds: r,
-            ends: Ends::Apart {
-                front: Cursor {
-                    stack: stack.clone(),
-                    elts: None,
-                },
-                back: Cursor { stack, elts: None },
-            },
-        }
+        let root = match self {
+            Tree::Empty => None,
+            Tree::Node(n) => Some(n.make_mut_ptr()),
+        };
+        IterMut(Walk::new(root, r), PhantomData)
     }
 
     pub(crate) fn iter_mut_cow<'a, Q>(
@@ -1396,13 +1341,6 @@ where
             None
         });
         t0.update_many(actions, &mut |k, v, _| v.map(|v| (k, v)))
-    }
-
-    fn is_empty(&self) -> bool {
-        match self {
-            Tree::Empty => true,
-            Tree::Node(..) => false,
-        }
     }
 
     pub(crate) fn len(&self) -> usize {

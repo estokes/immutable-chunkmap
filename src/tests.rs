@@ -1391,16 +1391,17 @@ mod structure {
     }
 }
 
-/// `IterMut` driven from both ends, keeping every reference it returns and
-/// writing through each one again after the walk is over. Only Miri sees an
-/// aliasing mistake here, and these are small enough for it:
+/// `Iter` and `IterMut` driven from both ends, over every kind of range. The
+/// `IterMut` walk keeps every reference it returns and writes through each one
+/// again after the walk is over. Only Miri sees an aliasing mistake there, and
+/// these are small enough for it:
 ///
-///     cargo +nightly miri test --lib iter_mut_ends
+///     cargo +nightly miri test --lib iter_ends
 ///
 /// with and without `MIRIFLAGS=-Zmiri-tree-borrows`, and `--features pool`.
-mod iter_mut_ends {
-    use crate::map::Map;
-    use alloc::vec::Vec;
+mod iter_ends {
+    use crate::map::{Map, NodeRef};
+    use alloc::{collections::BTreeSet, vec::Vec};
     use core::ops::Bound::{self, Excluded, Included, Unbounded};
 
     type M = Map<i32, i32, 4>;
@@ -1429,17 +1430,23 @@ mod iter_mut_ends {
         above && below
     }
 
-    /// Walk `range` of the map `2 * i => i` for `i` below `len`, adding 2 to
-    /// every value in it.
-    fn walk(len: i32, shared: bool, range: Range, order: Order) {
-        let mut m: M = (0..len).map(|i| (2 * i, i)).collect();
-        let orig = if shared { Some(m.clone()) } else { None };
-        let expect: Vec<i32> = (0..len)
-            .map(|i| 2 * i)
-            .filter(|k| in_range(*k, range))
-            .collect();
-        let mut it = m.range_mut_cow(range);
-        let mut held: Vec<&mut i32> = Vec::new();
+    /// The map `2 * i => i` for `i` below `len`
+    fn map(len: i32) -> M {
+        (0..len).map(|i| (2 * i, i)).collect()
+    }
+
+    /// Take the keys `expect` from `it` in `order`, handing each value to `f` as
+    /// it comes, and return the values.
+    fn drive<'a, I, V>(
+        mut it: I,
+        expect: &[i32],
+        order: Order,
+        mut f: impl FnMut(i32, &mut V),
+    ) -> Vec<V>
+    where
+        I: DoubleEndedIterator<Item = (&'a i32, V)>,
+    {
+        let mut held = Vec::new();
         let (mut front, mut back) = (0, expect.len());
         while front < back {
             let from_front = match order {
@@ -1447,7 +1454,7 @@ mod iter_mut_ends {
                 Order::BackThenFront(n) => held.len() >= n,
                 Order::Alternate => held.len() % 2 == 0,
             };
-            let (k, v) = if from_front {
+            let (k, mut v) = if from_front {
                 front += 1;
                 let (k, v) = it.next().unwrap();
                 assert_eq!(*k, expect[front - 1]);
@@ -1458,14 +1465,32 @@ mod iter_mut_ends {
                 assert_eq!(*k, expect[back]);
                 (k, v)
             };
-            assert_eq!(*v, *k / 2);
-            *v += 1;
+            f(*k, &mut v);
             held.push(v);
         }
         for _ in 0..2 {
             assert!(it.next().is_none());
             assert!(it.next_back().is_none());
         }
+        held
+    }
+
+    /// Walk `range` of `map(len)` with `Iter`, then with `IterMut`, adding 2 to
+    /// every value in it.
+    fn walk(len: i32, shared: bool, range: Range, order: Order) {
+        let mut m = map(len);
+        let orig = if shared { Some(m.clone()) } else { None };
+        let expect: Vec<i32> = (0..len)
+            .map(|i| 2 * i)
+            .filter(|k| in_range(*k, range))
+            .collect();
+        drive(m.range(range), &expect, order, |k, v| {
+            assert_eq!(**v, k / 2)
+        });
+        let held = drive(m.range_mut_cow(range), &expect, order, |k, v| {
+            assert_eq!(**v, k / 2);
+            **v += 1
+        });
         for v in held {
             *v += 1
         }
@@ -1527,6 +1552,71 @@ mod iter_mut_ends {
                     walk(len, shared, range, order);
                     shared = !shared;
                 }
+            }
+        }
+    }
+
+    fn nodes(
+        n: Option<NodeRef<'_, i32, i32, 4>>,
+        depth: usize,
+        f: &mut impl FnMut(usize, usize),
+    ) {
+        if let Some(n) = n {
+            f(n.identity(), depth);
+            nodes(n.left(), depth + 1, f);
+            nodes(n.right(), depth + 1, f);
+        }
+    }
+
+    /// `IterMut` copies every node it enters, so the nodes a map does not share
+    /// with the one it was cloned from are the ones a walk entered. To reach one
+    /// element that is the path to its node, and the next node the walk would
+    /// go to.
+    #[test]
+    fn seek_enters_one_path() {
+        let len = if cfg!(miri) { 96 } else { 4096 };
+        let orig = map(len);
+        let (mut theirs, mut height) = (BTreeSet::new(), 0);
+        nodes(orig.root(), 1, &mut |id, depth| {
+            theirs.insert(id);
+            height = height.max(depth);
+        });
+        let entered = |m: &M| {
+            let mut entered = 0;
+            nodes(m.root(), 1, &mut |id, _| {
+                entered += !theirs.contains(&id) as usize
+            });
+            entered
+        };
+        let last = 2 * len - 2;
+        for k in [-1, 0, 1, len - 1, len, last - 1, last, last + 1] {
+            let ge = (k.max(0) + 1) / 2 * 2;
+            let le = k.min(last).div_euclid(2) * 2;
+            let mut m = orig.clone();
+            assert_eq!(
+                m.range_mut_cow(k..).next().map(|(k, _)| *k),
+                Some(ge).filter(|k| *k <= last)
+            );
+            assert!(entered(&m) <= height + 1, "{k}..: {}", entered(&m));
+            let mut m = orig.clone();
+            assert_eq!(
+                m.range_mut_cow(..=k).next_back().map(|(k, _)| *k),
+                Some(le).filter(|k| *k >= 0)
+            );
+            assert!(entered(&m) <= height + 1, "..={k}: {}", entered(&m));
+            for from_front in [true, false] {
+                let mut m = orig.clone();
+                let mut it = m.range_mut_cow(k..=k);
+                let elt = if from_front {
+                    it.next()
+                } else {
+                    it.next_back()
+                };
+                assert_eq!(
+                    elt.map(|(k, _)| *k),
+                    Some(k).filter(|k| ge == le && *k == ge)
+                );
+                assert!(entered(&m) <= height + 1, "{k}..={k}: {}", entered(&m));
             }
         }
     }

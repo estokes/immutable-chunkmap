@@ -9,6 +9,20 @@
   of each chunk and stop where they meet. Walking from one end only
   was not affected
 
+* a range's seek was linear in the size of the map, not logarithmic
+  as documented: `range(k..)` entered every node below `k` before it
+  yielded, and `range_mut_cow(k..)` copied each of them when the map
+  was shared. `m.range(k..).next()` on a map of a million u64 in
+  32-entry chunks took 120 us and takes 130 ns
+
+* a range no longer compares each element with its bounds. It finds
+  the elements of a chunk that are in range once, when it reaches the
+  chunk. A bounded walk over String keys took 5 to 6 ns an element
+  and takes under 3
+
+* `Iter` and `IterMut` are one walk. A full walk of a million u64 in
+  512-entry chunks took 1.8 ns an element and takes 0.75
+
 2.1.6
 
 * `insert_many`, `update_many` and `from_iter` took their sorted input a

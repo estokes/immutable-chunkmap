@@ -5,7 +5,7 @@ use core::{
     cmp::{min, Ord, Ordering},
     fmt::{self, Debug, Formatter},
     iter, mem,
-    ops::Deref,
+    ops::{Deref, Range},
     slice,
 };
 
@@ -770,6 +770,25 @@ where
         &self.keys[i]
     }
 
+    pub(crate) fn keys(&self) -> &[K] {
+        &self.keys
+    }
+
+    pub(crate) fn range(
+        &self,
+        range: Range<usize>,
+    ) -> iter::Zip<slice::Iter<'_, K>, slice::Iter<'_, V>> {
+        self.keys[range.clone()].iter().zip(&self.vals[range])
+    }
+
+    pub(crate) fn range_mut_cow(
+        &mut self,
+        range: Range<usize>,
+    ) -> iter::Zip<slice::Iter<'_, K>, slice::IterMut<'_, V>> {
+        let inner = self.make_mut();
+        inner.keys[range.clone()].iter().zip(&mut inner.vals[range])
+    }
+
     pub(crate) fn val(&self, i: usize) -> &V {
         &self.vals[i]
     }
@@ -811,16 +830,5 @@ impl<'a, K: Ord + Clone, V: Clone, const SIZE: usize> IntoIterator
     type IntoIter = iter::Zip<slice::Iter<'a, K>, slice::Iter<'a, V>>;
     fn into_iter(self) -> Self::IntoIter {
         (&self.keys).into_iter().zip(&self.vals)
-    }
-}
-
-impl<'a, K: Ord + Clone, V: Clone, const SIZE: usize> IntoIterator
-    for &'a mut Chunk<K, V, SIZE>
-{
-    type Item = (&'a K, &'a mut V);
-    type IntoIter = iter::Zip<slice::Iter<'a, K>, slice::IterMut<'a, V>>;
-    fn into_iter(self) -> Self::IntoIter {
-        let inner = self.make_mut();
-        (&inner.keys).into_iter().zip(&mut inner.vals)
     }
 }
