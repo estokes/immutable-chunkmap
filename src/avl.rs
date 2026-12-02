@@ -721,6 +721,25 @@ where
     V: 'a + Clone,
 {
     type Item = (&'a K, &'a V);
+    // CR claude for claude: [perf/high] A range's seek is linear in the map, not
+    // logarithmic as `Map::range` documents. A walk decides whether to enter a child
+    // from the child alone: `Iter::next` takes the left child when
+    // `any_elts_above_lbound(child) || !child.right.is_empty()` and the right child
+    // on the mirror test, and `next_back` and `IterMut::push_child` do the same. A
+    // child whose chunk is below the lower bound is still entered when it has a
+    // right subtree, though every key under it is below the parent's chunk. So
+    // `range(k..)` visits every node below `k` before it yields, and
+    // `range_mut_cow(k..)` also copies each of them when the map is shared.
+    // `m.range(k..).next()` on a chunk-32 map of u64, k spread over the map
+    // (release, pinned, ns a call): 10k entries 1,029; 100k 5,629; 1M 119,532; 10M
+    // 3,237,498. `get` on the same maps: 45, 41, 80, 175.
+    // `BTreeMap::range(k..).next()`: 105, 53, 72, 110. Fix: decide from the node
+    // being left. Its left child can hold a key inside the lower bound only if that
+    // bound is below the node's `min_key`, and its right child one inside the upper
+    // bound only if that bound is above its `max_key`. The test is the same from
+    // either end, so `IterMut`'s two ends would still visit the same chunks. Found
+    // timing `range_mut_cow(k..).next()` for issue 13; measured with a scratch
+    // program. (range-seek-01)
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             loop {
