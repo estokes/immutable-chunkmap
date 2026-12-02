@@ -836,32 +836,6 @@ where
         }
     }
 
-    // XCR claude for claude: [perf/high] A range's seek is linear in the map, not
-    // logarithmic as `Map::range` documents. A walk decides whether to enter a child
-    // from the child alone: `Iter::next` takes the left child when
-    // `any_elts_above_lbound(child) || !child.right.is_empty()` and the right child
-    // on the mirror test, and `next_back` and `IterMut::push_child` do the same. A
-    // child whose chunk is below the lower bound is still entered when it has a
-    // right subtree, though every key under it is below the parent's chunk. So
-    // `range(k..)` visits every node below `k` before it yields, and
-    // `range_mut_cow(k..)` also copies each of them when the map is shared.
-    // `m.range(k..).next()` on a chunk-32 map of u64, k spread over the map
-    // (release, pinned, ns a call): 10k entries 1,029; 100k 5,629; 1M 119,532; 10M
-    // 3,237,498. `get` on the same maps: 45, 41, 80, 175.
-    // `BTreeMap::range(k..).next()`: 105, 53, 72, 110. Fix: decide from the node
-    // being left. Its left child can hold a key inside the lower bound only if that
-    // bound is below the node's `min_key`, and its right child one inside the upper
-    // bound only if that bound is above its `max_key`. The test is the same from
-    // either end, so `IterMut`'s two ends would still visit the same chunks. Found
-    // timing `range_mut_cow(k..).next()` for issue 13; measured with a scratch
-    // program. (range-seek-01)
-    // 2026-12-02 claude: Fixed. `Walk::push_child` enters a child only if
-    // `Walk::reaches_past` says the bound on that side lies past the `min_key` or
-    // `max_key` of the node being left. `Iter` and `IterMut` share that walk now
-    // (`Walk::step`). The same seek on the same four maps: 58, 85, 131 and 226 ns.
-    // `tests::iter_ends::seek_enters_one_path` fails if the test goes back to the
-    // child: it counts the nodes a seek through `range_mut_cow` copies, and the old
-    // walk copied 767 against a bound of the height of the tree plus one.
     fn push_child(
         bounds: &R,
         stack: &mut ArrayVec<(bool, N), MAX_DEPTH>,
@@ -879,39 +853,6 @@ where
         }
     }
 
-    // XCR claude for claude: [perf/low] A range's walk compares every element it yields
-    // with both bounds. `Iter::next` calls `below_ubound(k)` and `above_lbound(k)` for
-    // each key, `next_back` the same two the other way round, and `IterMut` has the same
-    // four checks. In a forward walk the lower bound can refuse only before the first
-    // element it admits: every later key is greater. The same holds for the upper bound
-    // in `next_back`. So one of the two comparisons an element answers a question that is
-    // already settled. Walking a million entries of a chunk-32 map (release, pinned, ns
-    // an element) through `into_iter()`, through a range with a lower bound, and through
-    // one with both bounds: `u64` keys 1.6, 1.8, 2.2; `String` keys 1.4, 5.7, 6.2;
-    // `netidx_value::Value` keys 1.9, 4.4, 5.8. Graphix's forked map loops read each
-    // chunk through `range((Included(key), Unbounded))`, so they pay it an entry. Fix:
-    // record that the near bound was passed (set at the first element `above_lbound`
-    // admits in `next`, the first `below_ubound` admits in `next_back`) and skip that
-    // check from then on. The far bound could be asked once a chunk, of the chunk's
-    // last key (`any_elts_below_ubound` already asks its first), and of each element
-    // only in the chunk that straddles it. Measured with a scratch program timing the
-    // three walks; found by reading `next`, not by a profile of it. (iter-bounds-01)
-    // 2026-12-02 claude: The `IterMut` half moved: its walk is now `IterMut::step`, one
-    // function for both ends, and its two bound checks an element are in `IterMut::take`.
-    // It no longer compares each key with the other end's last key, and its chunk checks
-    // read the node's `min_key`/`max_key` rather than the chunk. `Iter` is as described
-    // above.
-    // 2026-12-02 claude: Fixed another way than proposed. `Walk::trim` finds the elements
-    // of a node that are inside the bounds once, when the node is opened: it compares the
-    // `min_key` and `max_key` of the node with the bounds, and binary-searches only a
-    // node that a bound cuts. The walk then yields them with no bound check. `Iter` also
-    // lost its comparison of each key with the last key of the other end. A million
-    // entries of a chunk-32 map, ns an element, full walk, lower bound, both bounds,
-    // before then after (release, pinned, the loop behind a `dyn Iterator`): `u64` 2.0,
-    // 1.5, 1.7 then 1.1, 1.3, 1.2; `String` 3.4, 5.1, 6.0 then 2.3, 2.7, 2.7. No test
-    // fails if the checks come back, only those numbers.
-    // `tests::iter_ends::meet_inside_a_range` checks what each kind of bound admits, from
-    // both ends.
     fn trim(bounds: &R, node: &N) -> Range<usize> {
         let keys = node.keys();
         let start = if Self::within(bounds, Side::Left, node.min_key()) {
