@@ -14,7 +14,8 @@ use core::{
     hash::{Hash, Hasher},
     iter,
     marker::PhantomData,
-    ops::{Bound, Deref, Index, RangeBounds, RangeFull},
+    ops::{Bound, ControlFlow, Deref, Index, RangeBounds, RangeFull},
+    ptr::NonNull,
     slice,
 };
 
@@ -386,6 +387,13 @@ impl<K: Ord + Clone, V: Clone, const SIZE: usize> Node<K, V, SIZE> {
         Arc::make_mut(&mut self.0)
     }
 
+    // The pointer is the `Arc`'s own, not one made from the reference `make_mut`
+    // returns, so a later `make_mut` of this node leaves it valid.
+    fn make_mut_ptr(&mut self) -> NonNull<NodeInner<K, V, SIZE>> {
+        self.make_mut();
+        unsafe { NonNull::new_unchecked(Arc::as_ptr(self.arc()) as *mut _) }
+    }
+
     #[cfg(feature = "pool")]
     fn arc(&self) -> &Arc<NodeInner<K, V, SIZE>> {
         &self.0
@@ -700,6 +708,11 @@ where
 // last key (`any_elts_below_ubound` already asks its first), and of each element
 // only in the chunk that straddles it. Measured with a scratch program timing the
 // three walks; found by reading `next`, not by a profile of it. (iter-bounds-01)
+// 2026-12-02 claude: The `IterMut` half moved: its walk is now `IterMut::step`, one
+// function for both ends, and its two bound checks an element are in `IterMut::take`.
+// It no longer compares each key with the other end's last key, and its chunk checks
+// read the node's `min_key`/`max_key` rather than the chunk. `Iter` is as described
+// above.
 impl<'a, R, Q, K, V, const SIZE: usize> Iterator for Iter<'a, R, Q, K, V, SIZE>
 where
     Q: Ord + ?Sized,
@@ -829,6 +842,47 @@ where
     }
 }
 
+type ChunkIterMut<'a, K, V> = iter::Zip<slice::Iter<'a, K>, slice::IterMut<'a, V>>;
+type NodePtr<K, V, const SIZE: usize> = NonNull<NodeInner<K, V, SIZE>>;
+type NodeStack<K, V, const SIZE: usize> =
+    ArrayVec<(bool, NodePtr<K, V, SIZE>), MAX_DEPTH>;
+
+#[derive(Clone, Copy)]
+enum Side {
+    Left,
+    Right,
+}
+
+impl Side {
+    fn opposite(self) -> Self {
+        match self {
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+        }
+    }
+}
+
+// One end of an `IterMut`. The two ends hold pointers to the same nodes, and the
+// caller holds `&mut V`s into every chunk an end has been in, so
+// - a `NodePtr` comes from `Node::make_mut_ptr`, and a reference made from one is
+//   gone before either end makes another
+// - a chunk is borrowed once, by the end that reaches it first, and is not read
+//   through its node again
+struct Cursor<'a, K: Ord + Clone, V: Clone, const SIZE: usize> {
+    stack: NodeStack<K, V, SIZE>,
+    // the node whose chunk this end entered last, and what is left of that chunk
+    elts: Option<(NodePtr<K, V, SIZE>, ChunkIterMut<'a, K, V>)>,
+}
+
+enum Ends<'a, K: Ord + Clone, V: Clone, const SIZE: usize> {
+    Apart {
+        front: Cursor<'a, K, V, SIZE>,
+        back: Cursor<'a, K, V, SIZE>,
+    },
+    // both ends are in one chunk, and what is left of it is all that is left
+    Met(ChunkIterMut<'a, K, V>),
+}
+
 pub struct IterMut<'a, R, Q, K, V, const SIZE: usize>
 where
     Q: Ord + ?Sized,
@@ -837,13 +891,9 @@ where
     V: 'a + Clone,
 {
     q: PhantomData<Q>,
-    stack: ArrayVec<(bool, *mut Node<K, V, SIZE>), MAX_DEPTH>,
-    elts: Option<iter::Zip<slice::Iter<'a, K>, slice::IterMut<'a, V>>>,
-    current: Option<&'a K>,
-    stack_rev: ArrayVec<(bool, *mut Node<K, V, SIZE>), MAX_DEPTH>,
-    elts_rev: Option<iter::Zip<slice::Iter<'a, K>, slice::IterMut<'a, V>>>,
-    current_rev: Option<&'a K>,
+    tree: PhantomData<&'a mut Tree<K, V, SIZE>>,
     bounds: R,
+    ends: Ends<'a, K, V, SIZE>,
 }
 
 impl<'a, R, Q, K, V, const SIZE: usize> IterMut<'a, R, Q, K, V, SIZE>
@@ -853,42 +903,113 @@ where
     K: 'a + Borrow<Q> + Ord + Clone,
     V: 'a + Clone,
 {
-    // is at least one element of the chunk in bounds
-    fn any_elts_above_lbound(&self, n: &'a NodeInner<K, V, SIZE>) -> bool {
-        let l = n.elts().len();
-        match self.bounds.start_bound() {
-            Bound::Unbounded => true,
-            Bound::Included(bound) => l == 0 || n.elts().key(l - 1).borrow() >= bound,
-            Bound::Excluded(bound) => l == 0 || n.elts().key(l - 1).borrow() > bound,
+    fn within(bounds: &R, side: Side, k: &K) -> bool {
+        match side {
+            Side::Left => match bounds.start_bound() {
+                Bound::Unbounded => true,
+                Bound::Included(bound) => k.borrow() >= bound,
+                Bound::Excluded(bound) => k.borrow() > bound,
+            },
+            Side::Right => match bounds.end_bound() {
+                Bound::Unbounded => true,
+                Bound::Included(bound) => k.borrow() <= bound,
+                Bound::Excluded(bound) => k.borrow() < bound,
+            },
         }
     }
 
-    fn any_elts_below_ubound(&self, n: &'a NodeInner<K, V, SIZE>) -> bool {
-        let l = n.elts().len();
-        match self.bounds.end_bound() {
-            Bound::Unbounded => true,
-            Bound::Included(bound) => l == 0 || n.elts().key(0).borrow() <= bound,
-            Bound::Excluded(bound) => l == 0 || n.elts().key(0).borrow() < bound,
+    // Break is what `step` returns, Continue means `elts` ran out first
+    fn take(
+        bounds: &R,
+        elts: &mut ChunkIterMut<'a, K, V>,
+        near: Side,
+    ) -> ControlFlow<Option<(&'a K, &'a mut V)>> {
+        loop {
+            let elt = match near {
+                Side::Left => elts.next(),
+                Side::Right => elts.next_back(),
+            };
+            let (k, v) = match elt {
+                Some(elt) => elt,
+                None => break ControlFlow::Continue(()),
+            };
+            if !Self::within(bounds, near.opposite(), k) {
+                break ControlFlow::Break(None);
+            }
+            if Self::within(bounds, near, k) {
+                break ControlFlow::Break(Some((k, v)));
+            }
         }
     }
 
-    fn any_elts_in_bounds(&self, n: &'a NodeInner<K, V, SIZE>) -> bool {
-        self.any_elts_above_lbound(n) && self.any_elts_below_ubound(n)
-    }
-
-    fn above_lbound(&self, k: &'a K) -> bool {
-        match self.bounds.start_bound() {
-            Bound::Unbounded => true,
-            Bound::Included(bound) => k.borrow() >= bound,
-            Bound::Excluded(bound) => k.borrow() > bound,
+    fn push_child(
+        bounds: &R,
+        stack: &mut NodeStack<K, V, SIZE>,
+        node: NodePtr<K, V, SIZE>,
+        side: Side,
+    ) {
+        let node = unsafe { &mut *node.as_ptr() };
+        let child = match side {
+            Side::Left => &mut node.left,
+            Side::Right => &mut node.right,
+        };
+        if let Tree::Node(child) = child {
+            let (key, inner) = match side {
+                Side::Left => (child.max_key(), &child.right),
+                Side::Right => (child.min_key(), &child.left),
+            };
+            if Self::within(bounds, side, key) || !inner.is_empty() {
+                stack.push((false, child.make_mut_ptr()))
+            }
         }
     }
 
-    fn below_ubound(&self, k: &'a K) -> bool {
-        match self.bounds.end_bound() {
-            Bound::Unbounded => true,
-            Bound::Included(bound) => k.borrow() <= bound,
-            Bound::Excluded(bound) => k.borrow() < bound,
+    #[inline(always)]
+    fn step(&mut self, near: Side) -> Option<(&'a K, &'a mut V)> {
+        let Self { bounds, ends, .. } = self;
+        loop {
+            let (me, other) = match ends {
+                Ends::Met(elts) => {
+                    return match Self::take(bounds, elts, near) {
+                        ControlFlow::Break(elt) => elt,
+                        ControlFlow::Continue(()) => None,
+                    }
+                }
+                Ends::Apart { front, back } => match near {
+                    Side::Left => (front, back),
+                    Side::Right => (back, front),
+                },
+            };
+            if let Some((_, elts)) = &mut me.elts {
+                if let ControlFlow::Break(elt) = Self::take(bounds, elts, near) {
+                    return elt;
+                }
+            }
+            let node = loop {
+                let (visited, node) = me.stack.last_mut()?;
+                let node = *node;
+                if !*visited {
+                    *visited = true;
+                    Self::push_child(bounds, &mut me.stack, node, near);
+                    continue;
+                }
+                me.stack.pop();
+                Self::push_child(bounds, &mut me.stack, node, near.opposite());
+                let inner = unsafe { node.as_ref() };
+                if Self::within(bounds, Side::Left, inner.max_key())
+                    && Self::within(bounds, Side::Right, inner.min_key())
+                {
+                    break node;
+                }
+            };
+            match other.elts.take() {
+                Some((at, elts)) if at == node => *ends = Ends::Met(elts),
+                elts => {
+                    other.elts = elts;
+                    let chunk = unsafe { &mut *node.as_ptr() }.elts_mut();
+                    me.elts = Some((node, chunk.into_iter()));
+                }
+            }
         }
     }
 }
@@ -902,60 +1023,7 @@ where
 {
     type Item = (&'a K, &'a mut V);
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            loop {
-                let (k, v) = match &mut self.elts {
-                    &mut None => break,
-                    &mut Some(ref mut s) => match s.next() {
-                        Some((k, v)) => (k, v),
-                        None => break,
-                    },
-                };
-                if let Some(back) = self.current_rev {
-                    if k >= back {
-                        return None;
-                    }
-                }
-                if !self.below_ubound(k) {
-                    return None;
-                }
-                self.current = Some(k);
-                if self.above_lbound(k) {
-                    return Some((k, v));
-                }
-            }
-            if self.stack.is_empty() {
-                return None;
-            }
-            self.elts = None;
-            let top = self.stack.len() - 1;
-            let (visited, current) = self.stack[top];
-            if visited {
-                if self.any_elts_in_bounds(unsafe { &*current }) {
-                    self.elts =
-                        Some((unsafe { (*current).make_mut().elts_mut() }).into_iter());
-                }
-                self.stack.pop();
-                match unsafe { &mut (*current).make_mut().right } {
-                    Tree::Empty => (),
-                    Tree::Node(ref mut n) => {
-                        if self.any_elts_below_ubound(n) || !n.left.is_empty() {
-                            self.stack.push((false, n))
-                        }
-                    }
-                };
-            } else {
-                self.stack[top].0 = true;
-                match unsafe { &mut (*current).make_mut().left } {
-                    Tree::Empty => (),
-                    Tree::Node(n) => {
-                        if self.any_elts_above_lbound(n) || !n.right.is_empty() {
-                            self.stack.push((false, n))
-                        }
-                    }
-                }
-            }
-        }
+        self.step(Side::Left)
     }
 }
 
@@ -968,60 +1036,7 @@ where
     V: 'a + Clone,
 {
     fn next_back(&mut self) -> Option<Self::Item> {
-        loop {
-            loop {
-                let (k, v) = match &mut self.elts_rev {
-                    &mut None => break,
-                    &mut Some(ref mut s) => match s.next_back() {
-                        None => break,
-                        Some((k, v)) => (k, v),
-                    },
-                };
-                if let Some(front) = self.current {
-                    if k <= front {
-                        return None;
-                    }
-                }
-                if !self.above_lbound(k) {
-                    return None;
-                }
-                self.current_rev = Some(k);
-                if self.below_ubound(k) {
-                    return Some((k, v));
-                }
-            }
-            if self.stack_rev.is_empty() {
-                return None;
-            }
-            self.elts_rev = None;
-            let top = self.stack_rev.len() - 1;
-            let (visited, current) = self.stack_rev[top];
-            if visited {
-                if self.any_elts_in_bounds(unsafe { &*current }) {
-                    self.elts_rev =
-                        Some((unsafe { (*current).make_mut().elts_mut() }).into_iter());
-                }
-                self.stack_rev.pop();
-                match unsafe { &mut (*current).make_mut().left } {
-                    Tree::Empty => (),
-                    Tree::Node(ref mut n) => {
-                        if self.any_elts_above_lbound(n) || !n.right.is_empty() {
-                            self.stack_rev.push((false, n))
-                        }
-                    }
-                };
-            } else {
-                self.stack_rev[top].0 = true;
-                match unsafe { &mut (*current).make_mut().right } {
-                    Tree::Empty => (),
-                    Tree::Node(ref mut n) => {
-                        if self.any_elts_below_ubound(n) || !n.left.is_empty() {
-                            self.stack_rev.push((false, n))
-                        }
-                    }
-                }
-            }
-        }
+        self.step(Side::Right)
     }
 }
 
@@ -1114,35 +1129,21 @@ where
         K: Borrow<Q>,
         R: RangeBounds<Q> + 'a,
     {
-        match self {
-            Tree::Empty => IterMut {
-                q: PhantomData,
-                bounds: r,
-                stack: ArrayVec::<_, MAX_DEPTH>::new(),
-                elts: None,
-                current: None,
-                stack_rev: ArrayVec::<_, MAX_DEPTH>::new(),
-                elts_rev: None,
-                current_rev: None,
-            },
-            Tree::Node(ref mut n) => {
-                let mut stack =
-                    ArrayVec::<(bool, *mut Node<K, V, SIZE>), MAX_DEPTH>::new();
-                let mut stack_rev =
-                    ArrayVec::<(bool, *mut Node<K, V, SIZE>), MAX_DEPTH>::new();
-                stack.push((false, n));
-                stack_rev.push((false, n));
-                IterMut {
-                    q: PhantomData,
-                    bounds: r,
-                    stack,
+        let mut stack = NodeStack::new();
+        if let Tree::Node(n) = self {
+            stack.push((false, n.make_mut_ptr()))
+        }
+        IterMut {
+            q: PhantomData,
+            tree: PhantomData,
+            bounds: r,
+            ends: Ends::Apart {
+                front: Cursor {
+                    stack: stack.clone(),
                     elts: None,
-                    current: None,
-                    stack_rev,
-                    elts_rev: None,
-                    current_rev: None,
-                }
-            }
+                },
+                back: Cursor { stack, elts: None },
+            },
         }
     }
 

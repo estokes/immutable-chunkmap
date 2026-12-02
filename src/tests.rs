@@ -1390,3 +1390,144 @@ mod structure {
             .all(|n| n.strong_count() == 1));
     }
 }
+
+/// `IterMut` driven from both ends, keeping every reference it returns and
+/// writing through each one again after the walk is over. Only Miri sees an
+/// aliasing mistake here, and these are small enough for it:
+///
+///     cargo +nightly miri test --lib iter_mut_ends
+///
+/// with and without `MIRIFLAGS=-Zmiri-tree-borrows`, and `--features pool`.
+mod iter_mut_ends {
+    use crate::map::Map;
+    use alloc::vec::Vec;
+    use core::ops::Bound::{self, Excluded, Included, Unbounded};
+
+    type M = Map<i32, i32, 4>;
+    type Range = (Bound<i32>, Bound<i32>);
+
+    #[derive(Clone, Copy, Debug)]
+    enum Order {
+        /// this many from the front, the rest from the back
+        FrontThenBack(usize),
+        /// this many from the back, the rest from the front
+        BackThenFront(usize),
+        Alternate,
+    }
+
+    fn in_range(k: i32, (lo, hi): Range) -> bool {
+        let above = match lo {
+            Unbounded => true,
+            Included(lo) => k >= lo,
+            Excluded(lo) => k > lo,
+        };
+        let below = match hi {
+            Unbounded => true,
+            Included(hi) => k <= hi,
+            Excluded(hi) => k < hi,
+        };
+        above && below
+    }
+
+    /// Walk `range` of the map `2 * i => i` for `i` below `len`, adding 2 to
+    /// every value in it.
+    fn walk(len: i32, shared: bool, range: Range, order: Order) {
+        let mut m: M = (0..len).map(|i| (2 * i, i)).collect();
+        let orig = if shared { Some(m.clone()) } else { None };
+        let expect: Vec<i32> = (0..len)
+            .map(|i| 2 * i)
+            .filter(|k| in_range(*k, range))
+            .collect();
+        let mut it = m.range_mut_cow(range);
+        let mut held: Vec<&mut i32> = Vec::new();
+        let (mut front, mut back) = (0, expect.len());
+        while front < back {
+            let from_front = match order {
+                Order::FrontThenBack(n) => held.len() < n,
+                Order::BackThenFront(n) => held.len() >= n,
+                Order::Alternate => held.len() % 2 == 0,
+            };
+            let (k, v) = if from_front {
+                front += 1;
+                let (k, v) = it.next().unwrap();
+                assert_eq!(*k, expect[front - 1]);
+                (k, v)
+            } else {
+                back -= 1;
+                let (k, v) = it.next_back().unwrap();
+                assert_eq!(*k, expect[back]);
+                (k, v)
+            };
+            assert_eq!(*v, *k / 2);
+            *v += 1;
+            held.push(v);
+        }
+        for _ in 0..2 {
+            assert!(it.next().is_none());
+            assert!(it.next_back().is_none());
+        }
+        for v in held {
+            *v += 1
+        }
+        m.invariant();
+        assert_eq!(m.len(), len as usize);
+        for (k, v) in &m {
+            assert_eq!(*v, *k / 2 + if in_range(*k, range) { 2 } else { 0 });
+        }
+        if let Some(orig) = orig {
+            orig.invariant();
+            assert_eq!(orig.len(), len as usize);
+            for (k, v) in &orig {
+                assert_eq!(*v, *k / 2);
+            }
+        }
+    }
+
+    #[test]
+    fn meet_at_every_element() {
+        let lens: &[i32] = if cfg!(miri) {
+            &[0, 1, 4, 5, 11, 23]
+        } else {
+            &[0, 1, 4, 5, 11, 23, 64, 257]
+        };
+        for &len in lens {
+            for shared in [false, true] {
+                walk(len, shared, (Unbounded, Unbounded), Order::Alternate);
+                for n in 0..=len as usize {
+                    walk(len, shared, (Unbounded, Unbounded), Order::FrontThenBack(n));
+                    walk(len, shared, (Unbounded, Unbounded), Order::BackThenFront(n));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn meet_inside_a_range() {
+        let (len, at): (i32, &[i32]) = if cfg!(miri) {
+            (11, &[-1, 7, 8, 20])
+        } else {
+            (40, &[-1, 0, 7, 8, 9, 33, 34, 78, 79])
+        };
+        let mut bounds = Vec::from([Unbounded]);
+        for &k in at {
+            bounds.extend([Included(k), Excluded(k)]);
+        }
+        let mut shared = false;
+        for &lo in &bounds {
+            for &hi in &bounds {
+                let range = (lo, hi);
+                let n = (0..len).filter(|i| in_range(2 * i, range)).count();
+                for order in [
+                    Order::Alternate,
+                    Order::FrontThenBack(n / 2),
+                    Order::BackThenFront(n / 2),
+                    Order::FrontThenBack(n),
+                    Order::BackThenFront(n),
+                ] {
+                    walk(len, shared, range, order);
+                    shared = !shared;
+                }
+            }
+        }
+    }
+}

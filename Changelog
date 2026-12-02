@@ -1,3 +1,14 @@
+2.1.7
+
+* `iter_mut_cow` and `range_mut_cow` broke Rust's aliasing rules when
+  `next` and `next_back` were both called on one iterator (#13). Each
+  end made its own mutable path down the tree, so a step from one end
+  invalidated what the other end held and had handed out. No element
+  was ever returned twice, but it was undefined behavior under both
+  Stacked Borrows and Tree Borrows. The two ends now share one borrow
+  of each chunk and stop where they meet. Walking from one end only
+  was not affected
+
 2.1.6
 
 * `insert_many`, `update_many` and `from_iter` took their sorted input a
