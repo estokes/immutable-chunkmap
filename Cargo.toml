@@ -29,7 +29,7 @@ serde = { version = "1", default-features = false, features = [
     "alloc",
 ], optional = true }
 rayon = { version = "1", optional = true }
-poolshark = { version = "0.2.11", path = "../poolshark", optional = true }
+poolshark = { version = "0.2.12", path = "../poolshark", optional = true }
 
 [dev-dependencies]
 rayon = "1"

@@ -291,40 +291,6 @@ impl<K: Ord + Clone, V: Clone, const SIZE: usize> Poolable for Node<K, V, SIZE> 
     }
 }
 
-// XCR claude for claude: [bug/medium] With `pool`, a map whose key type is zero-sized
-// shares a node pool with maps and sets whose nodes are a different size, and a
-// node taken from that pool is used past the end of its allocation. poolshark's
-// `ULayout::new_layout` encodes a type of size 0 and alignment 1 as 0, which is
-// also `ULayout::empty`, so `Discriminant::add_param` leaves the slot free and the
-// next parameter takes it: `new_p2_size::<(), u64, 8>` and
-// `new_p2_size::<u64, (), 8>` are the same discriminant, while
-// `NodeInner<(), u64, 8>` is 32 bytes and `NodeInner<u64, (), 8>` is 48. Repro:
-//     let m: Map<(), u64, 8> = [((), 1)].into_iter().collect();
-//     drop(m);
-//     let s: Set<u64, 8> = [1, 2, 3].into_iter().collect();
-// Under `cargo +nightly miri run --features pool`: "constructing invalid value of
-// type &ArcInner<NodeInner<u64, (), 8>>: encountered a dangling reference (going
-// beyond the bounds of its allocation)", in `Tree::create`. Without `pool` it
-// prints `{1, 2, 3}`. A set is `V = ()` and is fine among other sets and maps; it
-// takes a zero-sized key to collide with one. `Chunk` uses the same discriminant;
-// its two layouts are the same size and I did not test whether that is enough.
-// The cause is in poolshark. Either it gives a zero-sized parameter an encoding
-// of its own, or this crate sets `DISCRIMINANT` to `None` when
-// `size_of::<K>() == 0`, for `Node` and `Chunk`. Yours to pick. (pool-zst-01)
-// 2026-12-02 claude: Eric ruled (2026-12-02): "Your poolshark fix is
-// straightforward and I accept it", and after seeing that a node holds two keys
-// and no values, so its size depends on which parameter is zero sized, agreed the
-// write past the end is real. poolshark 0.2.11 has the fix (444d437 there: the
-// alignment codes run 1 to 5, so no parameter encodes as an empty slot) and is
-// published.
-// 2026-12-02 claude: Nothing in this crate changed but the requirement: `pool` asks
-// for poolshark 0.2.11 in Cargo.toml.
-// `tests::contract::a_zero_sized_key_has_pools_of_its_own` asserts that `Node<(),
-// u64, 8>` and `Node<u64, (), 8>` have different discriminants (and the two chunks
-// likewise), then drops a `Map<(), u64, 8>` and builds a `Set<u64, 8>`. Built
-// against poolshark 0.2.10 it fails, both discriminants printing as [ULayout(67),
-// ULayout(32776), ULayout(0)]; against 0.2.11 it passes. In poolshark,
-// `a_zero_sized_parameter_takes_its_slot` covers the encoding.
 #[cfg(feature = "pool")]
 unsafe impl<K: Ord + Clone, V: Clone, const SIZE: usize> IsoPoolable
     for Node<K, V, SIZE>
@@ -371,36 +337,6 @@ impl<K: Ord + Clone, V: Clone, const SIZE: usize> Drop for Node<K, V, SIZE> {
 impl<K: Ord + Clone, V: Clone, const SIZE: usize> Node<K, V, SIZE> {
     /// The unguarded destructor body; only called from `drop`, under
     /// the DepthGuard whenever the TLS is accessible.
-    // XCR claude for claude: [bug/high] With `pool`, a node can be freed without
-    // dropping its chunk or its `min_key` and `max_key`, so the entries of that
-    // chunk are never dropped. `NodeInner` keeps those three in `MaybeUninit` and has
-    // no `Drop`; only `NodeInner::reset` drops them, and `really_drop` calls it only
-    // when `Arc::get_mut` succeeds. When `get_mut` fails and this still turns out to
-    // be the last strong reference, `Arc` frees the node and drops only `left` and
-    // `right`. That happens when
-    // - a `WeakMapRef` or `WeakSetRef` is alive, because `get_mut` wants no weak
-    //   references. `let w = m.downgrade(); drop(m);` on a `Map<u32, Canary, 8>` of
-    //   100 entries, `Canary` counting its clones and drops, leaves 8 of them live
-    //   for good, also after `drop(w)`. `Node::make_mut` goes the same way: one
-    //   `insert_cow` on a map that only a weak reference shares leaks 8.
-    // - two threads drop the last two clones of a map at once: both see a count of
-    //   2 and take the `None` arm, and the second frees the node. Two threads
-    //   dropping the two clones of a 4-entry map off a barrier leaked in 3 of
-    //   200,000 rounds.
-    // Without `pool` neither leaks. No test holds a weak reference across a drop or
-    // counts drops across threads. Fix: give the pooled `NodeInner` a `Drop` that
-    // does what `reset` does, so whichever reference is last drops the three
-    // fields; `reset` leaves `height_and_size` at 0, which makes that `Drop` do
-    // nothing for a node that went through it. (pool-drop-01)
-    // 2026-12-02 claude: Fixed: the pooled NodeInner has a Drop that calls reset, so
-    // whichever reference is last drops the chunk and the two keys; reset leaves
-    // height_and_size at 0, so a node that went through it is not dropped twice.
-    // Regression: tests::contract::a_weak_reference_keeps_no_value_alive with
-    // --features pool (a drop counter; drop a map under a WeakMapRef, and insert_cow
-    // under one) fails without the Drop. The two-thread race has no deterministic
-    // test; the scratch race (two threads dropping the two clones off a barrier)
-    // leaked in 3 of 200,000 rounds before and takes the same path the weak test
-    // does.
     fn really_drop(&mut self) {
         // an ordinary local: if `reset` unwinds, this drops what it did not reach
         let mut arc = unsafe { ManuallyDrop::take(&mut self.0) };
@@ -1206,39 +1142,6 @@ where
     /// merge two trees, where f is run on the intersection. O(log(n)
     /// + m) where n is the size of the largest tree, and m is the number of
     /// intersecting chunks.
-    // XCR claude for claude: [bug/high] `union`, `intersect` and `diff` hand the two
-    // values to `f` in an order that depends on the shape of the trees, so an `f`
-    // that is not symmetric gives wrong values. The docs of `Map::union` name them
-    // `v0` and `v1`, `v0` from `self`. Three places swap them:
-    // - `Tree::union`: when `t0` is not the taller tree it calls
-    //   `merge_root_to(&t1, &t0, f)`, and `merge_root_to` calls
-    //   `f(k, from's value, to's value)`, so `f` gets `t1`'s value first.
-    // - `Tree::intersect_int`: its last arm recurses as `intersect_int(&tl, &n0.left)`
-    //   and `intersect_int(&r1, &tr)`, the part of `t1` first.
-    // - `Chunk::intersect`: it swaps `c0` and `c1` to search for the shorter in the
-    //   longer, then calls `f(k, shorter's value, longer's value)`.
-    // Repro with 8-entry chunks, every value of `a` being "a" and of `b` "b":
-    //     a.union(&b, |_, v0, _| Some(*v0))
-    // and the same `f` for `intersect` and `diff`. With keys 0..6 in both, all three
-    // results hold "b" for every key. With 0..1000 in both, `union` holds "b" for 840
-    // keys, `intersect` and `diff` for all 1000. With `a` 0..1000 and `b` 0..10,
-    // `union` holds "b" for all 10 shared keys and the other two for 2. The rayon
-    // `FromParallelIterator` of `Map` reduces with
-    // `m0.union(&m1, |_, _, v1| Some(v1.clone()))`, so which duplicate it keeps is
-    // arbitrary too. Sets are not affected: their values are `()`. The tests pass
-    // because their `f` is `v0 + v1` or ignores the values. Fix: keep the part of
-    // `t0` first in every call (the two recursive calls of `intersect_int` compute
-    // the same thing with their arguments the other way round), and tell
-    // `merge_root_to` and `Chunk::intersect` which side is `t0`'s. (setop-order-01)
-    // 2026-12-02 claude: Fixed: Tree::union swaps the callback's values back when it
-    // merges t1's root into t0, Tree::intersect_int walks t0's part first, and
-    // Chunk::intersect indexes c0 and c1 by which is which and not by which is
-    // shorter. Map::union, intersect and diff now document (key, value in self, value
-    // in other). The rayon FromParallelIterator reduce relied on that order and is now
-    // later-wins as it says. Regression:
-    // tests::contract::set_operations_pass_the_value_of_self_first (self's values all
-    // 0, other's all 1, over six shapes of two maps; the callback asserts which is
-    // which and the results are checked against a BTreeMap).
     pub(crate) fn union<F>(
         t0: &Tree<K, V, SIZE>,
         t1: &Tree<K, V, SIZE>,
@@ -1511,46 +1414,6 @@ where
         }
     }
 
-    // XCR claude for claude: [risk/low] Removals can leave a node whose subtrees
-    // differ in height by 3, which `Tree::invariant` rejects ("tree is unbalanced
-    // 3"). The map stays right: in every case I saw, iteration was sorted and `get`
-    // found every key. `bal` repairs a difference of at most 3 between `l` and `r`
-    // with one rotation, and some callers can hand it more: `Tree::update_chunk`
-    // rebuilds `l` and `r` with a whole batch each, and `compact` (run at the end of
-    // every `bal`) can merge several sparse chunks out of the right subtree in one
-    // go. Found with a scratch fuzz: `Map<u32, u32, SIZE>` of 0..3000, thinned by
-    // single removes to every 2nd to 7th key, then `remove_many` of random runs,
-    // `remove` and `remove_cow` until empty, checking `invariant` after each step.
-    // Of 3000 seeds a chunk size it failed for 1 at `SIZE` 4 and 2 at 8, the first
-    // at each after a `remove_many`; 0 at 2 and 32. With `update_chunk` changed to
-    // use `join` and the same seeds, 4 failed at 8, the first after a single
-    // `remove`, so the batch is not the only way in. The crate's own random tests
-    // could hit this as a rare `invariant` panic. I have no fix to propose yet.
-    // (bal-01)
-    // 2026-12-02 claude: Found and fixed. Tree::bal did one rotation, which repairs
-    // a height difference of at most 3, and two callers gave it more. (1)
-    // Tree::update_chunk rebuilds both subtrees with a batch each: a remove_many
-    // that empties a subtree handed bal heights 1 and 5 (an instrumented copy of the
-    // scratch fuzz counted 14 such calls in 1600 runs, all from update_chunk's three
-    // bal calls). (2) compact, which bal runs on its result, can pull a whole
-    // subtree up into one chunk: removing one key from a 3-node, 3-entry subtree
-    // left it 1 node, two levels shorter, and the caller's bal then saw a difference
-    // of 4. The old Tree::join had the same hole, since it was built on bal. Now
-    // Tree::rotate is the old single rotation (no compaction, heights within 3,
-    // debug_assert), Tree::join walks down the taller side until the heights are
-    // within 3 and rotates on the way back up, for any two balanced trees, and bal
-    // is join then compact. It did not compound in what I measured, but nothing
-    // bounded it. Regression: tests::balance::a_batch_empties_a_subtree and
-    // a_removal_compacts_a_subtree build the two shapes node by node and fail on the
-    // old bal with 'tree is unbalanced 4' and '3'; thin_then_remove_runs_4 and _8
-    // are the scratch fuzz. The scratch fuzz (12,000 runs) is clean.
-    // 2026-12-02 claude: Whether it compounds, measured on 2.1.6 (scratch: 300 runs
-    // of 4000 mixed inserts and removals, single and batch, on about 10,000 keys,
-    // walking every node after every op): at chunk 4, 2 runs went out of balance,
-    // the worst height difference was 3, and the longest stretch out of balance was
-    // 95 ops before later updates repaired it; at chunk 8, 1 run, 3, 13 ops; at
-    // chunk 32, none. It did not grow past 3 there (the hand-built shape reaches 4).
-    // With the fix, none at any size.
     fn bal(l: &Tree<K, V, SIZE>, elts: Chunk<K, V, SIZE>, r: &Tree<K, V, SIZE>) -> Self {
         Tree::join(l, elts, r).compact()
     }
@@ -1617,22 +1480,6 @@ where
         self.update_chunk(chunk, &mut |k, v, _| Some((k, v)))
     }
 
-    // XCR claude for claude: [bug/low] `update_many` keeps the first of the entries that
-    // share a key and drops the others unseen (a stable sort, then `dedup_by`), so
-    // `insert_many` and `Map::from_iter` are first-wins:
-    // `[(1, "first"), (2, "only"), (1, "second"), (1, "third")]` collects to
-    // `{1: "first", 2: "only"}`. `BTreeMap` and `HashMap` collect last-wins, and so
-    // do a loop of `insert_cow` and this crate's serde `Deserialize`. No doc says
-    // which it is. If first-wins is meant, the docs of `update_many`, `insert_many`
-    // and `from_iter` should say so; if not, the dedup should keep the last.
-    // (dup-keys-01)
-    // 2026-12-02 claude: Eric ruled (2026-12-02): 'The small things should be fixed.'
-    // Read by claude as the recommendation here, keep the last; he did not name it.
-    // Done: update_many's dedup swaps a later duplicate into the kept slot, and the
-    // docs of insert_many and update_many say the last one wins.
-    // 2026-12-02 claude: Regression: tests::contract::the_last_of_duplicate_keys_wins
-    // (collect, insert_many, update_many and a loop of insert_cow against a BTreeMap,
-    // with a key given three times) fails if the dedup keeps the first.
     pub(crate) fn update_many<Q, D, E, F>(&self, elts: E, f: &mut F) -> Self
     where
         E: IntoIterator<Item = (Q, D)>,
