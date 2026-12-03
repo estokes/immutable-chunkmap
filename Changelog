@@ -33,6 +33,13 @@
   `clone` while a `_cow` method copied a shared node leaked a chunk.
   Without `pool` the unwind dropped them, and now it does with it
 
+* with `pool`, a map whose key type is zero sized and a set, or a map
+  with zero sized values, of the same chunk size shared one pool of
+  tree nodes, though their nodes differ in size: the larger written
+  into the smaller ran past the end of its allocation. The cause was in
+  poolshark, which gave both one discriminant; `pool` now requires
+  poolshark 0.2.11, where a zero sized parameter has its own encoding
+
 * removals could leave the tree out of balance: a `remove_many` or
   `update_many` that emptied most of a subtree, and a single removal
   that let a sparse subtree compact into fewer levels. Lookups and

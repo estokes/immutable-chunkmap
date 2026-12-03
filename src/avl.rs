@@ -291,7 +291,7 @@ impl<K: Ord + Clone, V: Clone, const SIZE: usize> Poolable for Node<K, V, SIZE> 
     }
 }
 
-// CR claude for eric: [bug/medium] With `pool`, a map whose key type is zero-sized
+// XCR claude for claude: [bug/medium] With `pool`, a map whose key type is zero-sized
 // shares a node pool with maps and sets whose nodes are a different size, and a
 // node taken from that pool is used past the end of its allocation. poolshark's
 // `ULayout::new_layout` encodes a type of size 0 and alignment 1 as 0, which is
@@ -311,6 +311,20 @@ impl<K: Ord + Clone, V: Clone, const SIZE: usize> Poolable for Node<K, V, SIZE> 
 // The cause is in poolshark. Either it gives a zero-sized parameter an encoding
 // of its own, or this crate sets `DISCRIMINANT` to `None` when
 // `size_of::<K>() == 0`, for `Node` and `Chunk`. Yours to pick. (pool-zst-01)
+// 2026-12-02 claude: Eric ruled (2026-12-02): "Your poolshark fix is
+// straightforward and I accept it", and after seeing that a node holds two keys
+// and no values, so its size depends on which parameter is zero sized, agreed the
+// write past the end is real. poolshark 0.2.11 has the fix (444d437 there: the
+// alignment codes run 1 to 5, so no parameter encodes as an empty slot) and is
+// published.
+// 2026-12-02 claude: Nothing in this crate changed but the requirement: `pool` asks
+// for poolshark 0.2.11 in Cargo.toml.
+// `tests::contract::a_zero_sized_key_has_pools_of_its_own` asserts that `Node<(),
+// u64, 8>` and `Node<u64, (), 8>` have different discriminants (and the two chunks
+// likewise), then drops a `Map<(), u64, 8>` and builds a `Set<u64, 8>`. Built
+// against poolshark 0.2.10 it fails, both discriminants printing as [ULayout(67),
+// ULayout(32776), ULayout(0)]; against 0.2.11 it passes. In poolshark,
+// `a_zero_sized_parameter_takes_its_slot` covers the encoding.
 #[cfg(feature = "pool")]
 unsafe impl<K: Ord + Clone, V: Clone, const SIZE: usize> IsoPoolable
     for Node<K, V, SIZE>

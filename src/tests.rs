@@ -1629,6 +1629,26 @@ mod contract {
 
     type M = Map<i32, i32, 4>;
 
+    /// A node holds two keys and no values, so its size depends on which of
+    /// the two parameters is zero sized
+    #[cfg(feature = "pool")]
+    #[test]
+    fn a_zero_sized_key_has_pools_of_its_own() {
+        use crate::{avl::Node, chunk::Chunk, set::Set};
+        use poolshark::IsoPoolable;
+        assert_ne!(
+            <Node<(), u64, 8> as IsoPoolable>::DISCRIMINANT,
+            <Node<u64, (), 8> as IsoPoolable>::DISCRIMINANT
+        );
+        assert_ne!(
+            <Chunk<(), u64, 8> as IsoPoolable>::DISCRIMINANT,
+            <Chunk<u64, (), 8> as IsoPoolable>::DISCRIMINANT
+        );
+        drop(core::iter::once(((), 1)).collect::<Map<(), u64, 8>>());
+        let s: Set<u64, 8> = (0..3).collect();
+        assert!(s.into_iter().copied().eq(0..3));
+    }
+
     #[test]
     fn update_of_an_absent_key_changes_nothing_else() {
         for len in [0, 1, 2, 4, 5, 9, 40] {
