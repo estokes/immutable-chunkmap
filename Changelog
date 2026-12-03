@@ -27,6 +27,12 @@
   or when a `_cow` method copied the map, and rarely when two threads
   dropped the last two clones of a map at the same moment
 
+* with `pool`, a key or value that panicked in `drop` left the rest
+  of the map undropped: the subtrees under the node being dropped,
+  and the memory of that node and chunk. A key that panicked in
+  `clone` while a `_cow` method copied a shared node leaked a chunk.
+  Without `pool` the unwind dropped them, and now it does with it
+
 * removals could leave the tree out of balance: a `remove_many` or
   `update_many` that emptied most of a subtree, and a single removal
   that let a sparse subtree compact into fewer levels. Lookups and

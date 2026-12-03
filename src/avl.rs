@@ -205,13 +205,22 @@ fn pack_height_and_size(height: u8, size: usize) -> u64 {
     ((height as u64) << 56) | size
 }
 
+/// What a node holds in a tree and not in the pool
+#[cfg(feature = "pool")]
+#[derive(Clone)]
+#[repr(C)]
+struct Live<K: Ord + Clone, V: Clone, const SIZE: usize> {
+    elts: Chunk<K, V, SIZE>,
+    min_key: K,
+    max_key: K,
+}
+
 #[cfg(feature = "pool")]
 #[derive(Debug)]
 #[repr(C)]
 pub(crate) struct NodeInner<K: Ord + Clone, V: Clone, const SIZE: usize> {
-    elts: MaybeUninit<Chunk<K, V, SIZE>>,
-    min_key: MaybeUninit<K>,
-    max_key: MaybeUninit<K>,
+    // initialized exactly when height_and_size > 0
+    live: MaybeUninit<Live<K, V, SIZE>>,
     left: Tree<K, V, SIZE>,
     right: Tree<K, V, SIZE>,
     height_and_size: u64,
@@ -220,15 +229,11 @@ pub(crate) struct NodeInner<K: Ord + Clone, V: Clone, const SIZE: usize> {
 #[cfg(feature = "pool")]
 impl<K: Ord + Clone, V: Clone, const SIZE: usize> Clone for NodeInner<K, V, SIZE> {
     fn clone(&self) -> Self {
-        unsafe {
-            Self {
-                elts: MaybeUninit::new(self.elts.assume_init_ref().clone()),
-                min_key: MaybeUninit::new(self.min_key.assume_init_ref().clone()),
-                max_key: MaybeUninit::new(self.max_key.assume_init_ref().clone()),
-                left: self.left.clone(),
-                right: self.right.clone(),
-                height_and_size: self.height_and_size,
-            }
+        Self {
+            live: MaybeUninit::new(self.live().clone()),
+            left: self.left.clone(),
+            right: self.right.clone(),
+            height_and_size: self.height_and_size,
         }
     }
 }
@@ -269,9 +274,7 @@ impl<K: Ord + Clone, V: Clone, const SIZE: usize> Poolable for Node<K, V, SIZE> 
 
     fn empty() -> Self {
         let n = NodeInner {
-            elts: MaybeUninit::zeroed(),
-            min_key: MaybeUninit::zeroed(),
-            max_key: MaybeUninit::zeroed(),
+            live: MaybeUninit::zeroed(),
             left: Tree::Empty,
             right: Tree::Empty,
             height_and_size: 0,
@@ -385,14 +388,13 @@ impl<K: Ord + Clone, V: Clone, const SIZE: usize> Node<K, V, SIZE> {
     // leaked in 3 of 200,000 rounds before and takes the same path the weak test
     // does.
     fn really_drop(&mut self) {
-        match Arc::get_mut(&mut self.0) {
-            None => unsafe { ManuallyDrop::drop(&mut self.0) },
-            Some(inner) => {
-                unsafe { inner.reset() }
-                if let Some(mut n) = unsafe { insert_raw(ptr::read(self)) } {
-                    unsafe { ManuallyDrop::drop(&mut n.0) };
-                    mem::forget(n); // don't call ourselves recursively
-                }
+        // an ordinary local: if `reset` unwinds, this drops what it did not reach
+        let mut arc = unsafe { ManuallyDrop::take(&mut self.0) };
+        if let Some(inner) = Arc::get_mut(&mut arc) {
+            unsafe { inner.reset() }
+            if let Some(mut n) = unsafe { insert_raw(Self(ManuallyDrop::new(arc))) } {
+                unsafe { ManuallyDrop::drop(&mut n.0) };
+                mem::forget(n); // don't call ourselves recursively
             }
         }
     }
@@ -486,30 +488,30 @@ where
 {
     #[cfg(feature = "pool")]
     unsafe fn reset(&mut self) {
-        let Self {
-            elts,
-            min_key,
-            max_key,
-            left,
-            right,
-            height_and_size,
-        } = self;
-        if *height_and_size > 0 {
-            unsafe {
-                elts.assume_init_drop();
-                min_key.assume_init_drop();
-                max_key.assume_init_drop();
-            }
-            *left = Tree::Empty;
-            *right = Tree::Empty;
-            *height_and_size = 0
+        if self.height_and_size > 0 {
+            // Not live from here on, so a drop that panics below leaves nothing
+            // to drop twice; what it leaves undropped is still in the node.
+            self.height_and_size = 0;
+            unsafe { self.live.assume_init_drop() }
+            self.left = Tree::Empty;
+            self.right = Tree::Empty;
         }
     }
 
-    // a node that is not in the pool will never have elts set to None
+    // a node that is not in the pool is live
+    #[cfg(feature = "pool")]
+    fn live(&self) -> &Live<K, V, SIZE> {
+        unsafe { self.live.assume_init_ref() }
+    }
+
+    #[cfg(feature = "pool")]
+    fn live_mut(&mut self) -> &mut Live<K, V, SIZE> {
+        unsafe { self.live.assume_init_mut() }
+    }
+
     #[cfg(feature = "pool")]
     fn elts(&self) -> &Chunk<K, V, SIZE> {
-        unsafe { self.elts.assume_init_ref() }
+        &self.live().elts
     }
 
     #[cfg(not(feature = "pool"))]
@@ -517,10 +519,9 @@ where
         &self.elts
     }
 
-    // a node that is not in the pool will never have elts set to None
     #[cfg(feature = "pool")]
     fn elts_mut(&mut self) -> &mut Chunk<K, V, SIZE> {
-        unsafe { self.elts.assume_init_mut() }
+        &mut self.live_mut().elts
     }
 
     #[cfg(not(feature = "pool"))]
@@ -528,10 +529,9 @@ where
         &mut self.elts
     }
 
-    // a node that is not in the pool will never have min_key set to None
     #[cfg(feature = "pool")]
     fn min_key(&self) -> &K {
-        unsafe { self.min_key.assume_init_ref() }
+        &self.live().min_key
     }
 
     #[cfg(not(feature = "pool"))]
@@ -539,10 +539,9 @@ where
         &self.min_key
     }
 
-    // a node that is not in the pool will never have max_key set to None
     #[cfg(feature = "pool")]
     fn max_key(&self) -> &K {
-        unsafe { self.max_key.assume_init_ref() }
+        &self.live().max_key
     }
 
     #[cfg(not(feature = "pool"))]
@@ -556,16 +555,15 @@ where
 
     #[cfg(feature = "pool")]
     fn mutated(&mut self) {
-        unsafe {
-            if let Some((min, max)) = self.elts().min_max_key() {
-                *self.min_key.assume_init_mut() = min;
-                *self.max_key.assume_init_mut() = max;
-            }
-            self.height_and_size = pack_height_and_size(
-                1 + max(self.left.height(), self.right.height()),
-                self.left.len() + self.right.len(),
-            );
+        let live = self.live_mut();
+        if let Some((min, max)) = live.elts.min_max_key() {
+            live.min_key = min;
+            live.max_key = max;
         }
+        self.height_and_size = pack_height_and_size(
+            1 + max(self.left.height(), self.right.height()),
+            self.left.len() + self.right.len(),
+        );
     }
 
     #[cfg(not(feature = "pool"))]
@@ -1373,9 +1371,11 @@ where
             pack_height_and_size(1 + max(l.height(), r.height()), l.len() + r.len());
         let mut t = take::<Node<K, V, SIZE>>();
         let inner = Arc::get_mut(&mut t.0).unwrap();
-        inner.elts = MaybeUninit::new(elts);
-        inner.min_key = MaybeUninit::new(min_key);
-        inner.max_key = MaybeUninit::new(max_key);
+        inner.live = MaybeUninit::new(Live {
+            elts,
+            min_key,
+            max_key,
+        });
         inner.left = l.clone();
         inner.right = r.clone();
         inner.height_and_size = height_and_size;
@@ -2066,7 +2066,7 @@ where
                 Tree::Node(ref tn) => {
                     if !in_range(lower, upper, tn.elts()) {
                         panic!("tree invariant violated lower\n{:#?}\n\nupper\n{:#?}\n\nelts\n{:#?}\n\ntree\n{:#?}",
-                               lower, upper, &tn.elts, t)
+                               lower, upper, tn.elts(), t)
                     };
                     if !sorted(tn.elts()) {
                         panic!("elements isn't sorted")

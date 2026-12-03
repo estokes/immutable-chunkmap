@@ -10,7 +10,7 @@ use core::{
 };
 
 #[cfg(feature = "pool")]
-use core::{mem::ManuallyDrop, ptr};
+use core::mem::ManuallyDrop;
 #[cfg(feature = "pool")]
 use poolshark::{
     local::{insert_raw, take},
@@ -140,17 +140,48 @@ unsafe impl<K: Ord + Clone, V: Clone, const SIZE: usize> IsoPoolable
 
 #[cfg(feature = "pool")]
 impl<K: Ord + Clone, V: Clone, const SIZE: usize> Drop for Chunk<K, V, SIZE> {
+    // XCR claude for eric: [bug/low] With `pool`, a key or value whose `Drop`
+    // panics leaves the rest of the map undropped. `Chunk::drop` and
+    // `Node::really_drop` reset the chunk or node in place and then pool it, with
+    // the `Arc` in a `ManuallyDrop`: when the reset unwinds nothing drops the
+    // `Arc`, so what the reset had not reached is never dropped and the memory is
+    // not freed. For a node that is its `min_key`, `max_key` and both subtrees;
+    // for a chunk, its values when a key panics. Scratch: a
+    // `Map<usize, Canary, 8>` where one value panics in `drop` (unless the thread
+    // is already panicking), dropped under `catch_unwind`, counting live values
+    // after: of 100 entries, 68 are never dropped when entry 0 panics and 36 when
+    // entry 50 does; of 1000, 944 and 488. Without `pool` it is 0 every time, as
+    // the unwind drops the rest. `test_panic_during_nested_map_drop` asserts that
+    // count is 0, but its maps hold one entry each, so no node has a subtree;
+    // Miri's leak check on it reports 563 nodes and 563 chunks. The pooled
+    // `NodeInner::clone` has a hole of the same kind: it clones the chunk into a
+    // `MaybeUninit` and then the two keys, so a `K::clone` that panics there
+    // leaves that reference to the chunk never dropped. (pool-unwind-01)
+    // 2026-12-02 claude: Fixed, not asked for: it came out of the whole-suite
+    // Miri run of the read before 2.1.7, so this wants Eric's eye. Chunk::drop
+    // and Node::really_drop move the Arc out of its ManuallyDrop into a local
+    // before they reset it, so a reset that unwinds drops the Arc like any other
+    // value, and with it what the reset had not reached. NodeInner keeps the
+    // chunk and the two keys in one MaybeUninit<Live>, dropped in place as one
+    // struct, and reset marks the node not live first so the NodeInner Drop that
+    // follows on unwind drops nothing twice. Live derives Clone, which closes the
+    // clone hole. Cost: pooled persistent insert and remove run about 0.5% more
+    // instructions (16.69e9 to 16.79e9 for a million of each at chunk 32) and
+    // insert times about 1% slower; insert_cow, remove_cow, bulk build and drop
+    // are unchanged. Regression: tests::unwind::a_panic_in_a_drop_strands_nothing
+    // (a key or a value that panics in drop, first, middle and last, with and
+    // without a weak reference) and a_panic_in_a_clone_strands_nothing (the panic
+    // moved through every clone of six kinds of update on a shared map); with
+    // --features pool both fail on the commit before, 214 and 8 values never
+    // dropped.
     fn drop(&mut self) {
-        match Arc::get_mut(&mut self.0) {
-            None => unsafe {
-                ManuallyDrop::drop(&mut self.0);
-            },
-            Some(inner) => {
-                inner.reset();
-                if let Some(mut t) = unsafe { insert_raw::<Self>(ptr::read(self)) } {
-                    unsafe { ManuallyDrop::drop(&mut t.0) };
-                    mem::forget(t); // don't call ourselves recursively
-                }
+        // an ordinary local: if `reset` unwinds, this drops what it did not reach
+        let mut arc = unsafe { ManuallyDrop::take(&mut self.0) };
+        if let Some(inner) = Arc::get_mut(&mut arc) {
+            inner.reset();
+            if let Some(mut t) = unsafe { insert_raw(Self(ManuallyDrop::new(arc))) } {
+                unsafe { ManuallyDrop::drop(&mut t.0) };
+                mem::forget(t); // don't call ourselves recursively
             }
         }
     }

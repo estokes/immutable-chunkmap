@@ -1770,6 +1770,148 @@ mod contract {
     }
 }
 
+/// What a map does when a key's or a value's `Drop` or `Clone` panics
+mod unwind {
+    extern crate std;
+    use crate::map::Map;
+    use core::{
+        cmp::Ordering,
+        sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    };
+    use std::{
+        panic::{catch_unwind, AssertUnwindSafe},
+        sync::Mutex,
+    };
+
+    static LIVE: AtomicUsize = AtomicUsize::new(0);
+    static ARMED: AtomicUsize = AtomicUsize::new(usize::MAX);
+    /// how many more clones succeed
+    static FUSE: AtomicUsize = AtomicUsize::new(usize::MAX);
+    /// the tests here share the counters above
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    /// Counted while alive. Every copy of the armed one panics in `drop`
+    /// unless the thread is panicking already, and `clone` panics when the
+    /// fuse runs out
+    #[derive(Debug)]
+    struct Canary(usize);
+
+    impl Canary {
+        fn new(id: usize) -> Self {
+            LIVE.fetch_add(1, Relaxed);
+            Canary(id)
+        }
+    }
+
+    impl Clone for Canary {
+        fn clone(&self) -> Self {
+            match FUSE.load(Relaxed) {
+                usize::MAX => (),
+                0 => {
+                    FUSE.store(usize::MAX, Relaxed);
+                    panic!("canary {} clone", self.0)
+                }
+                left => FUSE.store(left - 1, Relaxed),
+            }
+            Self::new(self.0)
+        }
+    }
+
+    impl Drop for Canary {
+        fn drop(&mut self) {
+            LIVE.fetch_sub(1, Relaxed);
+            if ARMED.load(Relaxed) == self.0 && !std::thread::panicking() {
+                panic!("canary {}", self.0)
+            }
+        }
+    }
+
+    impl PartialEq for Canary {
+        fn eq(&self, other: &Self) -> bool {
+            self.0 == other.0
+        }
+    }
+
+    impl Eq for Canary {}
+
+    impl PartialOrd for Canary {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl Ord for Canary {
+        fn cmp(&self, other: &Self) -> Ordering {
+            self.0.cmp(&other.0)
+        }
+    }
+
+    /// Each update of a shared map, with the panic moved through every clone
+    /// it makes. What the map holds after a panic is not checked, only that
+    /// everything is dropped once.
+    #[test]
+    fn a_panic_in_a_clone_strands_nothing() {
+        const LEN: usize = 40;
+        type M = Map<Canary, Canary, 4>;
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        fn c(id: usize) -> Canary {
+            Canary::new(id)
+        }
+        let ops: [fn(&mut M); 6] = [
+            |m| drop(m.insert_cow(c(LEN + 1), c(0))),
+            |m| drop(m.remove_cow(&c(LEN))),
+            |m| *m.get_or_insert_cow(c(LEN + 1), || c(0)) = c(1),
+            |m| *m = m.insert(c(LEN + 1), c(0)).0,
+            |m| *m = m.remove(&c(LEN)).0,
+            |m| *m = m.insert_many((0..8).map(|k| (c(2 * k + 1), c(k)))),
+        ];
+        for (i, op) in ops.iter().enumerate() {
+            let mut fuse = 0;
+            loop {
+                let mut m: M = (0..LEN).map(|k| (c(2 * k), c(k))).collect();
+                let shared = m.clone();
+                FUSE.store(fuse, Relaxed);
+                let done = catch_unwind(AssertUnwindSafe(|| op(&mut m))).is_ok();
+                FUSE.store(usize::MAX, Relaxed);
+                shared.invariant();
+                assert_eq!(shared.len(), LEN);
+                drop((m, shared));
+                assert_eq!(LIVE.load(Relaxed), 0, "op {i}, fuse {fuse}");
+                if done {
+                    break;
+                }
+                fuse += 1;
+            }
+            assert!(fuse > 0, "op {} cloned nothing", i);
+        }
+    }
+
+    #[test]
+    fn a_panic_in_a_drop_strands_nothing() {
+        const LEN: usize = 100;
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // keys are 0..LEN and values LEN..2 * LEN
+        for armed in [0, LEN / 2, LEN - 1, LEN, LEN + LEN / 2, 2 * LEN - 1] {
+            for weak in [false, true] {
+                let m: Map<Canary, Canary, 4> = (0..LEN)
+                    .map(|k| (Canary::new(k), Canary::new(LEN + k)))
+                    .collect();
+                let weak = weak.then(|| m.downgrade());
+                ARMED.store(armed, Relaxed);
+                let caught = catch_unwind(AssertUnwindSafe(|| drop(m)));
+                ARMED.store(usize::MAX, Relaxed);
+                assert!(caught.is_err());
+                assert_eq!(
+                    LIVE.load(Relaxed),
+                    0,
+                    "armed {armed}, weak {}",
+                    weak.is_some()
+                );
+            }
+        }
+    }
+}
+
 /// Removals that take more than one level off a subtree at once. The trees
 /// are built node by node, so a subtree can be as thin and its chunks as
 /// sparse as the invariant allows.
