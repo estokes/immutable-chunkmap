@@ -14,7 +14,7 @@ use core::{
     marker::PhantomData,
     mem,
     ops::{Bound, Deref, Index, Range, RangeBounds, RangeFull},
-    ptr::{self, NonNull},
+    ptr::NonNull,
     slice,
 };
 
@@ -22,6 +22,7 @@ use core::{
 use core::{
     cell::Cell,
     mem::{ManuallyDrop, MaybeUninit},
+    ptr,
     sync::atomic::{AtomicUsize, Ordering as AOrdering},
 };
 #[cfg(feature = "pool")]
@@ -656,13 +657,31 @@ impl Side {
     }
 }
 
+// Where a node is in its tree: its place is above every place in its left subtree
+// and below every place in its right one. It is the turns of the path from the
+// root, left 0 and right 1, then a 1.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Place(u64);
+
+impl Place {
+    const ROOT: Self = Place(1 << 63);
+
+    fn child(self, side: Side) -> Self {
+        let turn = (self.0 & self.0.wrapping_neg()) >> 1;
+        assert!(turn != 0, "the tree is more than {} nodes deep", MAX_DEPTH);
+        match side {
+            Side::Left => Place(self.0 - turn),
+            Side::Right => Place(self.0 + turn),
+        }
+    }
+}
+
 // A node as a walk of `'a` holds it: `&Node` to read the tree, `NodeMut` to copy it
 // on write
 trait Held<'a>: Copy {
     type Key;
     type Elts: DoubleEndedIterator;
 
-    fn is(self, other: Self) -> bool;
     fn min_key(&self) -> &Self::Key;
     fn max_key(&self) -> &Self::Key;
     fn keys(&self) -> &[Self::Key];
@@ -673,10 +692,6 @@ trait Held<'a>: Copy {
 impl<'a, K: Ord + Clone, V: Clone, const SIZE: usize> Held<'a> for &'a Node<K, V, SIZE> {
     type Key = K;
     type Elts = ChunkIter<'a, K, V>;
-
-    fn is(self, other: Self) -> bool {
-        ptr::eq(self, other)
-    }
 
     fn min_key(&self) -> &K {
         NodeInner::min_key(self)
@@ -733,10 +748,6 @@ where
     type Key = K;
     type Elts = ChunkIterMut<'a, K, V>;
 
-    fn is(self, other: Self) -> bool {
-        self.0 == other.0
-    }
-
     fn min_key(&self) -> &K {
         unsafe { self.0.as_ref() }.min_key()
     }
@@ -769,9 +780,13 @@ where
 }
 
 struct Cursor<N, E> {
-    stack: ArrayVec<(bool, N), MAX_DEPTH>,
-    // the node this end opened last, and what is left of its elements
-    elts: Option<(N, E)>,
+    // the nodes this end has yet to open, each under the one before it. Only the
+    // last can be one whose child on this end's side is still to be pushed, and
+    // `fresh` says that it is.
+    stack: ArrayVec<(Place, N), MAX_DEPTH>,
+    fresh: bool,
+    // where the node this end opened last is, and what is left of its elements
+    elts: Option<(Place, E)>,
 }
 
 enum Ends<N, E> {
@@ -797,17 +812,17 @@ where
     R: RangeBounds<Q>,
 {
     fn new(root: Option<N>, bounds: R) -> Self {
-        let stack: ArrayVec<_, MAX_DEPTH> =
-            root.into_iter().map(|root| (false, root)).collect();
+        let end = || Cursor {
+            stack: root.into_iter().map(|root| (Place::ROOT, root)).collect(),
+            fresh: true,
+            elts: None,
+        };
         Walk {
             q: PhantomData,
             bounds,
             ends: Ends::Apart {
-                front: Cursor {
-                    stack: stack.clone(),
-                    elts: None,
-                },
-                back: Cursor { stack, elts: None },
+                front: end(),
+                back: end(),
             },
         }
     }
@@ -841,19 +856,25 @@ where
         }
     }
 
+    // returns whether it pushed one
     fn push_child(
         bounds: &R,
-        stack: &mut ArrayVec<(bool, N), MAX_DEPTH>,
-        node: N,
+        stack: &mut ArrayVec<(Place, N), MAX_DEPTH>,
+        (place, node): (Place, N),
         side: Side,
-    ) {
+    ) -> bool {
         let key = match side {
             Side::Left => node.min_key(),
             Side::Right => node.max_key(),
         };
-        if Self::reaches_past(bounds, side, key) {
-            if let Some(child) = node.child(side) {
-                stack.push((false, child))
+        if !Self::reaches_past(bounds, side, key) {
+            return false;
+        }
+        match node.child(side) {
+            None => false,
+            Some(child) => {
+                stack.push((place.child(side), child));
+                true
             }
         }
     }
@@ -889,27 +910,84 @@ where
                     return Some(elt);
                 }
             }
-            let node = loop {
-                let (visited, node) = me.stack.last_mut()?;
-                let node = *node;
-                if !*visited {
-                    *visited = true;
-                    Self::push_child(bounds, &mut me.stack, node, near);
+            let (place, node) = loop {
+                let top = *me.stack.last()?;
+                if me.fresh {
+                    me.fresh = Self::push_child(bounds, &mut me.stack, top, near);
                     continue;
                 }
                 me.stack.pop();
-                Self::push_child(bounds, &mut me.stack, node, near.opposite());
+                me.fresh = Self::push_child(bounds, &mut me.stack, top, near.opposite());
+                let (_, node) = top;
                 if Self::within(bounds, Side::Left, node.max_key())
                     && Self::within(bounds, Side::Right, node.min_key())
                 {
-                    break node;
+                    break top;
                 }
             };
+            // Each end opens nodes in the order of their places, the front upward
+            // and the back downward, whatever the bounds answer. An end stops at the
+            // place of the node the other opened last, so no node is opened twice
+            // even when `R` or `Q` answers differently from one call to the next.
+            // XCR claude for eric: [bug/high] `IterMut` could hand out two `&mut V` to
+            // one element, in safe code. The two ends of `Walk::step` noticed each
+            // other only when the node one was about to open was the node the other
+            // had opened last (`at.is(node)`), and that is so only while both ends
+            // get the same answers from the bounds. `RangeBounds` and `Ord` are safe
+            // traits, and an impl with a `Cell` in it may answer differently from one
+            // call to the next. Reported from outside, and reproduced: a map of two
+            // chunks, A below B, and `range_mut_cow` of a range that says `0..=7`
+            // while `next` takes all of A and the first of B, then says `0..=3`.
+            // `next_back` passes over B, comes to A, which is not the node the front
+            // opened last, and opens it again while the caller holds the `&mut`s
+            // that `next` yielded. An `Ord` on `Q` that changes does the same.
+            // `iter_mut_cow` was not open to it, it compares nothing, and `Iter`
+            // could only yield an element twice. The walk with two ends is new in
+            // 2.1.7, so no release has it. The other unsafe code of the crate (the
+            // pool, `Tree::get_or_insert_cow`, `Chunk::make_mut`) consults no
+            // comparison. (iter-cross-01)
+            // 2026-12-03 claude: Fixed. Every node on a `Cursor`'s stack carries its
+            // `Place`, where it is in key order by the path from the root alone. Each
+            // end opens nodes in the order of their places whatever the bounds
+            // answer, and `Walk::step` stops an end at the place of the node the
+            // other end opened last, so no node is opened twice. `Held::is` is gone:
+            // the ends are at one node when their places are equal. The visited flag
+            // of each stack entry became `Cursor::fresh`, since only the last entry
+            // can be unvisited, so an entry is still 16 bytes and the iterators are
+            // no larger. A walk that reaches a node more than 64 deep panics in
+            // `Place::child`; before, it panicked when its stack held more than 64
+            // nodes, which an AVL tree needs the same 10^13 nodes for. What catches
+            // a regression:
+            // `iter_ends::bounds_that_move_yield_no_element_twice` walks ranges whose
+            // bounds change between calls and between looks at a bound, keeps every
+            // `&mut`, and fails with "was yielded twice" when the stop is taken out,
+            // without Miri. Run on it: the suite with no features (117 tests) and
+            // with pool, serde and rayon (125, and 13 doc tests); `iter_ends` under
+            // Miri with Stacked Borrows and Tree Borrows, with and without pool;
+            // every feature set builds without a warning. Released 2.1.6 yields no
+            // element twice in 115248 such walks, so the hole was only in the
+            // unreleased walk. Cost, timed in one binary against the commit before,
+            // box quiet, one P-core, a million u64: a mutable seek,
+            // `range_mut_cow(k..).next()`, 124 ns to 135 at 32 a chunk and 93 to 108
+            // at 512, where two copies of the same code differ by under 1 ns; in a
+            // second binary the same seek is 100 to 130 instructions more and 1 to 2%
+            // more cycles. Walking, ns an element, is within what two copies of the
+            // same code differ by, which is up to 25%, except alternating ends at 512
+            // a chunk, 1.00 to 1.19. A leaner form, one place for each cursor and
+            // none on the stack, was not built.
             match other.elts.take() {
-                Some((at, elts)) if at.is(node) => *ends = Ends::Met(elts),
-                elts => {
-                    other.elts = elts;
-                    me.elts = Some((node, node.open(Self::trim(bounds, &node))));
+                Some((at, elts)) if at == place => *ends = Ends::Met(elts),
+                at => {
+                    let passed = at.as_ref().map_or(false, |(at, _)| match near {
+                        Side::Left => place > *at,
+                        Side::Right => place < *at,
+                    });
+                    other.elts = at;
+                    if passed {
+                        me.stack.clear();
+                        return None;
+                    }
+                    me.elts = Some((place, node.open(Self::trim(bounds, &node))));
                 }
             }
         }

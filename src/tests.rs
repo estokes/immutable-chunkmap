@@ -1402,7 +1402,13 @@ mod structure {
 mod iter_ends {
     use crate::map::{Map, NodeRef};
     use alloc::{collections::BTreeSet, vec::Vec};
-    use core::ops::Bound::{self, Excluded, Included, Unbounded};
+    use core::{
+        cell::Cell,
+        ops::{
+            Bound::{self, Excluded, Included, Unbounded},
+            RangeBounds,
+        },
+    };
 
     type M = Map<i32, i32, 4>;
     type Range = (Bound<i32>, Bound<i32>);
@@ -1551,6 +1557,128 @@ mod iter_ends {
                 ] {
                     walk(len, shared, range, order);
                     shared = !shared;
+                }
+            }
+        }
+    }
+
+    /// A range that is one of two, whichever `turn` says each time the walk
+    /// looks at a bound
+    struct Moving<'a> {
+        ranges: [Range; 2],
+        looks: Cell<usize>,
+        turn: &'a dyn Fn(usize) -> bool,
+    }
+
+    impl Moving<'_> {
+        fn now(&self) -> &Range {
+            self.looks.set(self.looks.get() + 1);
+            &self.ranges[(self.turn)(self.looks.get()) as usize]
+        }
+    }
+
+    impl RangeBounds<i32> for Moving<'_> {
+        fn start_bound(&self) -> Bound<&i32> {
+            self.now().0.as_ref()
+        }
+
+        fn end_bound(&self) -> Bound<&i32> {
+            self.now().1.as_ref()
+        }
+    }
+
+    /// Take from both ends of `m.range_mut_cow(range)` in `order` until both
+    /// are done, keeping every `&mut` it yields, and check that it yielded no
+    /// element twice. `step` is told the number of each call before it is made.
+    fn no_element_twice(len: i32, range: Moving, order: Order, step: impl Fn(usize)) {
+        let mut m = map(len);
+        let mut it = m.range_mut_cow(range);
+        let mut held = Vec::new();
+        let (mut calls, mut done) = (0, [false; 2]);
+        while done != [true; 2] {
+            let from_front = match order {
+                Order::FrontThenBack(n) => calls < n,
+                Order::BackThenFront(n) => calls >= n,
+                Order::Alternate => calls % 2 == 0,
+            };
+            step(calls);
+            calls += 1;
+            let elt = if from_front {
+                it.next()
+            } else {
+                it.next_back()
+            };
+            match elt {
+                Some(elt) => held.push(elt),
+                None => done[from_front as usize] = true,
+            }
+            if calls > 4 * len as usize + 8 {
+                done = [true; 2]
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for (k, v) in held {
+            assert!(seen.insert(*k), "{} was yielded twice", k);
+            *v += 1
+        }
+        m.invariant();
+        for (k, v) in &m {
+            assert_eq!(*v, *k / 2 + seen.contains(k) as i32);
+        }
+    }
+
+    /// `RangeBounds` and `Ord` are safe to implement, so one that answers
+    /// differently from call to call may make a walk yield anything but two
+    /// `&mut` to one element.
+    #[test]
+    fn bounds_that_move_yield_no_element_twice() {
+        let (len, at): (i32, &[i32]) = if cfg!(miri) {
+            (11, &[8])
+        } else {
+            (23, &[7, 8, 30])
+        };
+        let mut bounds = Vec::from([Unbounded]);
+        for &k in at {
+            bounds.extend([Included(k), Excluded(k)]);
+        }
+        for &lo in &bounds {
+            for &hi in &bounds {
+                for &lo1 in &bounds {
+                    for &hi1 in &bounds {
+                        let ranges = [(lo, hi), (lo1, hi1)];
+                        for n in 0..=len as usize {
+                            let turned = Cell::new(false);
+                            for order in [
+                                Order::FrontThenBack(n),
+                                Order::BackThenFront(n),
+                                Order::Alternate,
+                            ] {
+                                turned.set(false);
+                                let range = Moving {
+                                    ranges,
+                                    looks: Cell::new(0),
+                                    turn: &|_| turned.get(),
+                                };
+                                no_element_twice(len, range, order, |calls| {
+                                    turned.set(calls >= n)
+                                });
+                            }
+                        }
+                        for period in [1, 2, 3, 5, 7] {
+                            for order in [
+                                Order::FrontThenBack(len as usize / 2),
+                                Order::BackThenFront(len as usize / 2),
+                                Order::Alternate,
+                            ] {
+                                let range = Moving {
+                                    ranges,
+                                    looks: Cell::new(0),
+                                    turn: &|looks| looks / period % 2 == 1,
+                                };
+                                no_element_twice(len, range, order, |_| ());
+                            }
+                        }
+                    }
                 }
             }
         }
