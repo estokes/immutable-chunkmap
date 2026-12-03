@@ -497,6 +497,23 @@ where
                     previous: Some(self.vals[i].clone()),
                 }
             }
+            // CR claude for claude: [bug/high] `Map::update` loses entries when the key
+            // is absent and `f` returns `None`. This arm copies `self[..i]` into the new
+            // chunk and copies `self[i..]` only inside the `Some` branch, so on `None`
+            // it returns the chunk cut off at `i`: every entry of this chunk above the
+            // key is gone from the new map, with no error. It takes a key that falls
+            // between two keys of one chunk; a key below or above the chunk (`InLeft`,
+            // `InRight`) is handled. `Chunk::update_mut` and `Chunk::update_chunk` are
+            // right, so `update_cow`, `update_many` and `remove` are not affected.
+            // Repro:
+            //     let m: Map<i32, i32, 8> = (0..4).map(|i| (2 * i, i)).collect();
+            //     let (n, _) = m.update(3, (), |_, (), cur| cur.map(|(k, v)| (*k, *v)));
+            // `n` is `{0: 0, 2: 1}`: 4 and 6 are lost. On a million entries in 512-entry
+            // chunks one `update(k, (), |_, (), _| None)` of an absent `k` lost up to
+            // 511. `|k, (), v| v.map(..)` is the shape the doc example of `Map::update`
+            // uses. No test calls `update` with an `f` that returns `None` for an
+            // absent key. Fix: ask `f` first, and on `None` return the chunk as it is
+            // (`self.clone()`). (chunk-update-01)
             Loc::NotPresent(i) => {
                 let mut elts = Chunk::empty();
                 let inner = Arc::get_mut(&mut elts.0).unwrap();
