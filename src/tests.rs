@@ -719,16 +719,16 @@ where
         assert_eq!(i, end);
     }
     {
-        let mut i = end - 1;
+        let mut i = end;
         let mut r = t.range(&vals[start].0..&vals[end].0);
         while let Some((k, v)) = r.next_back() {
+            assert!(i > start);
+            i -= 1;
             let (k_, v_) = (&vals[i].0, &vals[i].1);
             assert_eq!(k, k_);
             assert_eq!(v, v_);
-            assert!(i >= start);
-            i -= 1;
         }
-        assert_eq!(start - 1, i);
+        assert_eq!(i, start);
     }
 }
 
@@ -1618,6 +1618,267 @@ mod iter_ends {
                 );
                 assert!(entered(&m) <= height + 1, "{k}..={k}: {}", entered(&m));
             }
+        }
+    }
+}
+
+mod contract {
+    use crate::map::Map;
+    use alloc::{collections::BTreeMap, vec::Vec};
+    use core::sync::atomic::{AtomicIsize, Ordering::SeqCst};
+
+    type M = Map<i32, i32, 4>;
+
+    #[test]
+    fn update_of_an_absent_key_changes_nothing_else() {
+        for len in [0, 1, 2, 4, 5, 9, 40] {
+            let m: M = (0..len).map(|i| (2 * i, i)).collect();
+            for k in -1..=2 * len {
+                let cur = m.get(&k).copied();
+                let (kept, prev) =
+                    m.update(k, (), |_, (), cur| cur.map(|(k, v)| (*k, *v)));
+                kept.invariant();
+                assert_eq!((&kept, prev), (&m, cur), "keep {k} of {len}");
+                let mut cow = m.clone();
+                let prev = cow.update_cow(k, (), |_, (), cur| cur.map(|(k, v)| (*k, *v)));
+                cow.invariant();
+                assert_eq!((&cow, prev), (&m, cur), "keep {k} of {len}, cow");
+
+                let removed = m.remove(&k).0;
+                let (gone, prev) = m.update(k, (), |_, (), _| None);
+                gone.invariant();
+                assert_eq!((&gone, prev), (&removed, cur), "drop {k} of {len}");
+                let mut cow = m.clone();
+                let prev = cow.update_cow(k, (), |_, (), _| None);
+                cow.invariant();
+                assert_eq!((&cow, prev), (&removed, cur), "drop {k} of {len}, cow");
+            }
+        }
+    }
+
+    /// Every value of `a` is 0 and of `b` is 1, and the callback answers 2
+    #[test]
+    fn set_operations_pass_the_value_of_self_first() {
+        for (na, nb, step) in [
+            (0, 5, 1),
+            (5, 0, 1),
+            (6, 6, 1),
+            (300, 10, 1),
+            (10, 300, 1),
+            (300, 300, 1),
+            (300, 100, 3),
+            (40, 900, 7),
+        ] {
+            let a: M = (0..na).map(|k| (k, 0)).collect();
+            let b: M = (0..nb).map(|k| (k * step, 1)).collect();
+            let shared = a.into_iter().filter(|(k, _)| b.get(k).is_some()).count();
+            let mut calls = 0;
+            let mut f = |k: &i32, v0: &i32, v1: &i32| {
+                assert_eq!((a.get(k), b.get(k)), (Some(v0), Some(v1)));
+                calls += 1;
+                Some(2)
+            };
+            let union = a.union(&b, &mut f);
+            let intersect = a.intersect(&b, &mut f);
+            let diff = a.diff(&b, &mut f);
+            assert_eq!(calls, 3 * shared, "{na} {nb} {step}");
+            let merged = |k: &i32| match (a.get(k), b.get(k)) {
+                (Some(_), Some(_)) => 2,
+                (Some(v), None) | (None, Some(v)) => *v,
+                (None, None) => unreachable!(),
+            };
+            let model = |keys: &mut dyn Iterator<Item = i32>| {
+                keys.map(|k| (k, merged(&k))).collect::<BTreeMap<_, _>>()
+            };
+            let got = |m: &M| {
+                m.into_iter()
+                    .map(|(k, v)| (*k, *v))
+                    .collect::<BTreeMap<_, _>>()
+            };
+            let (ka, kb) = (0..na, (0..nb).map(|k| k * step));
+            assert_eq!(got(&union), model(&mut ka.clone().chain(kb)));
+            assert_eq!(
+                got(&intersect),
+                model(&mut ka.clone().filter(|k| b.get(k).is_some()))
+            );
+            assert_eq!(got(&diff), model(&mut ka.clone()));
+            for m in [union, intersect, diff] {
+                m.invariant()
+            }
+        }
+    }
+
+    #[test]
+    fn the_last_of_duplicate_keys_wins() {
+        let pairs: Vec<(i32, i32)> = (0..200).map(|i| (i * 7 % 23, i)).collect();
+        let model: BTreeMap<i32, i32> = pairs.iter().copied().collect();
+        let mut one_by_one = M::new();
+        for (k, v) in pairs.iter().copied() {
+            one_by_one.insert_cow(k, v);
+        }
+        for m in [
+            pairs.iter().copied().collect::<M>(),
+            M::new().insert_many(pairs.iter().copied()),
+            M::new().update_many(pairs.iter().copied(), |k, v, _| Some((k, v))),
+            one_by_one,
+        ] {
+            m.invariant();
+            assert!(m.into_iter().eq(&model));
+        }
+    }
+
+    #[test]
+    fn a_weak_reference_keeps_no_value_alive() {
+        static LIVE: AtomicIsize = AtomicIsize::new(0);
+        struct Canary;
+        impl Canary {
+            fn new() -> Self {
+                LIVE.fetch_add(1, SeqCst);
+                Canary
+            }
+        }
+        impl Clone for Canary {
+            fn clone(&self) -> Self {
+                Self::new()
+            }
+        }
+        impl Drop for Canary {
+            fn drop(&mut self) {
+                LIVE.fetch_sub(1, SeqCst);
+            }
+        }
+        let map = || {
+            (0..50)
+                .map(|i| (i, Canary::new()))
+                .collect::<Map<i32, Canary, 4>>()
+        };
+
+        let m = map();
+        let weak = m.downgrade();
+        assert_eq!(LIVE.load(SeqCst), 50);
+        drop(m);
+        assert_eq!(LIVE.load(SeqCst), 0);
+        assert!(weak.upgrade().is_none());
+
+        let mut m = map();
+        let weak = m.downgrade();
+        m.insert_cow(50, Canary::new());
+        assert_eq!(LIVE.load(SeqCst), 51);
+        assert!(weak.upgrade().is_none());
+        drop(m);
+        assert_eq!(LIVE.load(SeqCst), 0);
+    }
+}
+
+/// Removals that take more than one level off a subtree at once. The trees
+/// are built node by node, so a subtree can be as thin and its chunks as
+/// sparse as the invariant allows.
+mod balance {
+    use crate::map::{Map, NodeHandle};
+    use alloc::vec::Vec;
+    use rand::{thread_rng, Rng};
+
+    type M = Map<i32, i32, 4>;
+    type H = NodeHandle<i32, i32, 4>;
+
+    /// A full tree of `height` with full chunks, of the keys after `*last`
+    fn full(height: u32, last: &mut i32) -> Option<H> {
+        if height == 0 {
+            return None;
+        }
+        let left = full(height - 1, last);
+        let pairs: Vec<_> = (0..4)
+            .map(|_| {
+                *last += 1;
+                (*last, *last)
+            })
+            .collect();
+        let right = full(height - 1, last);
+        Some(unsafe { H::create(left, pairs, right) })
+    }
+
+    /// The keys 1, 2 and 3 in three nodes one under the other, left of a
+    /// root whose right subtree is a full tree of height 5
+    fn thin_left() -> M {
+        let one = |k, right| Some(unsafe { H::create(None, [(k, k)], right) });
+        let left = one(1, one(2, one(3, None)));
+        let mut last = 13;
+        let right = full(5, &mut last);
+        let m = M::from_root(Some(unsafe {
+            H::create(left, (10..14).map(|k| (k, k)), right)
+        }));
+        m.invariant();
+        m
+    }
+
+    #[test]
+    fn a_batch_empties_a_subtree() {
+        let m = thin_left();
+        let n = m.remove_many([1, 2, 3]);
+        n.invariant();
+        assert!(n.into_iter().eq(m.range(10..)));
+        let n = m.update_many((1..=3).map(|k| (k, ())), |_, (), _| None);
+        n.invariant();
+        assert!(n.into_iter().eq(m.range(10..)));
+    }
+
+    #[test]
+    fn a_removal_compacts_a_subtree() {
+        let m = thin_left();
+        for k in 1..=3 {
+            let (n, prev) = m.remove(&k);
+            n.invariant();
+            assert_eq!(prev, Some(k));
+            assert_eq!(n.len(), m.len() - 1);
+            let mut n = m.clone();
+            assert_eq!(n.remove_cow(&k), Some(k));
+            n.invariant();
+            let (n, prev) = m.update(k, (), |_, (), _| None);
+            n.invariant();
+            assert_eq!(prev, Some(k));
+            let mut n = m.clone();
+            assert_eq!(n.update_cow(k, (), |_, (), _| None), Some(k));
+            n.invariant();
+        }
+    }
+
+    /// Thin a map out one key at a time, then take runs of keys out of it
+    fn thin_then_remove_runs<const SIZE: usize>() {
+        let mut rng = thread_rng();
+        let len: i32 = if cfg!(miri) { 120 } else { 3000 };
+        let mut m: Map<i32, i32, SIZE> = (0..len).map(|k| (k, k)).collect();
+        let keep = rng.gen_range(2..8);
+        let cow = rng.gen_bool(0.5);
+        for k in (0..len).filter(|k| k % keep != 0) {
+            if cow {
+                m.remove_cow(&k);
+            } else {
+                m = m.remove(&k).0;
+            }
+        }
+        m.invariant();
+        while m.len() > 0 {
+            let k = rng.gen_range(0..len);
+            match rng.gen_range(0..3) {
+                0 => m = m.remove_many(k..k + rng.gen_range(1..=3 * keep * SIZE as i32)),
+                1 => m = m.remove(&k).0,
+                _ => drop(m.remove_cow(&k)),
+            }
+            m.invariant();
+        }
+    }
+
+    #[test]
+    fn thin_then_remove_runs_4() {
+        for _ in 0..if cfg!(miri) { 1 } else { 40 } {
+            thin_then_remove_runs::<4>()
+        }
+    }
+
+    #[test]
+    fn thin_then_remove_runs_8() {
+        for _ in 0..if cfg!(miri) { 1 } else { 40 } {
+            thin_then_remove_runs::<8>()
         }
     }
 }

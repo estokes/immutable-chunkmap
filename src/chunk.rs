@@ -497,7 +497,7 @@ where
                     previous: Some(self.vals[i].clone()),
                 }
             }
-            // CR claude for claude: [bug/high] `Map::update` loses entries when the key
+            // XCR claude for claude: [bug/high] `Map::update` loses entries when the key
             // is absent and `f` returns `None`. This arm copies `self[..i]` into the new
             // chunk and copies `self[i..]` only inside the `Some` branch, so on `None`
             // it returns the chunk cut off at `i`: every entry of this chunk above the
@@ -514,49 +514,38 @@ where
             // uses. No test calls `update` with an `f` that returns `None` for an
             // absent key. Fix: ask `f` first, and on `None` return the chunk as it is
             // (`self.clone()`). (chunk-update-01)
-            Loc::NotPresent(i) => {
-                let mut elts = Chunk::empty();
-                let inner = Arc::get_mut(&mut elts.0).unwrap();
-                inner.keys.extend(self.keys[0..i].iter().cloned());
-                inner.vals.extend(self.vals[0..i].iter().cloned());
-                let overflow = match f(q, d, None) {
-                    None => None,
-                    Some((k, v)) => {
-                        if inner.keys.len() == SIZE {
-                            let (ok, ov) =
-                                (inner.keys.pop().unwrap(), inner.vals.pop().unwrap());
-                            inner.keys.push(k);
-                            inner.vals.push(v);
-                            Some((ok, ov))
-                        } else {
-                            inner.keys.push(k);
-                            inner.vals.push(v);
-                            let mut iter = self.keys[i..self.len()]
-                                .iter()
-                                .cloned()
-                                .zip(self.vals[i..self.len()].iter().cloned());
-                            loop {
-                                match iter.next() {
-                                    None => break None,
-                                    Some((k, v)) => {
-                                        if inner.keys.len() < SIZE {
-                                            inner.keys.push(k);
-                                            inner.vals.push(v);
-                                        } else {
-                                            break Some((k, v));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                };
-                Update::Updated {
-                    elts,
-                    overflow,
+            // 2026-12-02 claude: Fixed: the absent-key arm of Chunk::update asks f first
+            // and returns the chunk unchanged when f gives None; only an insert builds a
+            // new chunk, and only then can the last entry overflow. Regression:
+            // tests::contract::update_of_an_absent_key_changes_nothing_else (update and
+            // update_cow against the original map, for every absent key of a 4-chunk
+            // map) fails if the arm copies before it asks.
+            Loc::NotPresent(i) => match f(q, d, None) {
+                None => Update::Updated {
+                    elts: self.clone(),
+                    overflow: None,
                     previous: None,
+                },
+                Some((k, v)) => {
+                    let mut elts = Chunk::empty();
+                    let inner = Arc::get_mut(&mut elts.0).unwrap();
+                    let fits = min(self.len(), SIZE - 1);
+                    inner.keys.extend(self.keys[0..i].iter().cloned());
+                    inner.vals.extend(self.vals[0..i].iter().cloned());
+                    inner.keys.push(k);
+                    inner.vals.push(v);
+                    inner.keys.extend(self.keys[i..fits].iter().cloned());
+                    inner.vals.extend(self.vals[i..fits].iter().cloned());
+                    Update::Updated {
+                        elts,
+                        overflow: self.keys[fits..]
+                            .first()
+                            .cloned()
+                            .zip(self.vals[fits..].first().cloned()),
+                        previous: None,
+                    }
                 }
-            }
+            },
             loc @ Loc::InLeft | loc @ Loc::InRight => {
                 if !leaf || self.len() == SIZE {
                     match loc {
@@ -692,19 +681,14 @@ where
     ) where
         F: FnMut(&K, &V, &V) -> Option<V>,
     {
-        if c0.len() > 0 && c1.len() > 0 {
-            let (c0, c1) = if c0.len() < c1.len() {
-                (c0, c1)
-            } else {
-                (c1, c0)
-            };
-            r.extend(c0.keys.iter().enumerate().filter_map(|(i, k)| {
-                match c1.keys.binary_search(&k) {
-                    Err(_) => None,
-                    Ok(j) => f(k, &c0.vals[i], &c1.vals[j]).map(|v| (k.clone(), v)),
-                }
-            }))
-        }
+        let swap = c0.len() > c1.len();
+        let (short, long) = if swap { (c1, c0) } else { (c0, c1) };
+        r.extend(short.keys.iter().enumerate().filter_map(|(i, k)| {
+            let j = long.keys.binary_search(k).ok()?;
+            let (i0, i1) = if swap { (j, i) } else { (i, j) };
+            let k = &c0.keys[i0];
+            f(k, &c0.vals[i0], &c1.vals[i1]).map(|v| (k.clone(), v))
+        }))
     }
 
     pub(crate) fn remove_elt_at(&self, i: usize) -> Self {

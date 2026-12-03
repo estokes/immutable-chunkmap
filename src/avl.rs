@@ -4,8 +4,6 @@ use alloc::{
     vec::Vec,
 };
 use arrayvec::ArrayVec;
-#[cfg(feature = "pool")]
-use core::mem::MaybeUninit;
 use core::{
     borrow::Borrow,
     cmp::{max, min, Eq, Ord, Ordering, PartialEq, PartialOrd},
@@ -14,6 +12,7 @@ use core::{
     hash::{Hash, Hasher},
     iter,
     marker::PhantomData,
+    mem,
     ops::{Bound, Deref, Index, Range, RangeBounds, RangeFull},
     ptr::{self, NonNull},
     slice,
@@ -22,7 +21,7 @@ use core::{
 #[cfg(feature = "pool")]
 use core::{
     cell::Cell,
-    mem::{self, ManuallyDrop},
+    mem::{ManuallyDrop, MaybeUninit},
     sync::atomic::{AtomicUsize, Ordering as AOrdering},
 };
 #[cfg(feature = "pool")]
@@ -234,6 +233,13 @@ impl<K: Ord + Clone, V: Clone, const SIZE: usize> Clone for NodeInner<K, V, SIZE
     }
 }
 
+#[cfg(feature = "pool")]
+impl<K: Ord + Clone, V: Clone, const SIZE: usize> Drop for NodeInner<K, V, SIZE> {
+    fn drop(&mut self) {
+        unsafe { self.reset() }
+    }
+}
+
 #[cfg(not(feature = "pool"))]
 #[derive(Clone, Debug)]
 pub(crate) struct NodeInner<K: Ord + Clone, V: Clone, const SIZE: usize> {
@@ -348,7 +354,7 @@ impl<K: Ord + Clone, V: Clone, const SIZE: usize> Drop for Node<K, V, SIZE> {
 impl<K: Ord + Clone, V: Clone, const SIZE: usize> Node<K, V, SIZE> {
     /// The unguarded destructor body; only called from `drop`, under
     /// the DepthGuard whenever the TLS is accessible.
-    // CR claude for claude: [bug/high] With `pool`, a node can be freed without
+    // XCR claude for claude: [bug/high] With `pool`, a node can be freed without
     // dropping its chunk or its `min_key` and `max_key`, so the entries of that
     // chunk are never dropped. `NodeInner` keeps those three in `MaybeUninit` and has
     // no `Drop`; only `NodeInner::reset` drops them, and `really_drop` calls it only
@@ -369,6 +375,15 @@ impl<K: Ord + Clone, V: Clone, const SIZE: usize> Node<K, V, SIZE> {
     // does what `reset` does, so whichever reference is last drops the three
     // fields; `reset` leaves `height_and_size` at 0, which makes that `Drop` do
     // nothing for a node that went through it. (pool-drop-01)
+    // 2026-12-02 claude: Fixed: the pooled NodeInner has a Drop that calls reset, so
+    // whichever reference is last drops the chunk and the two keys; reset leaves
+    // height_and_size at 0, so a node that went through it is not dropped twice.
+    // Regression: tests::contract::a_weak_reference_keeps_no_value_alive with
+    // --features pool (a drop counter; drop a map under a WeakMapRef, and insert_cow
+    // under one) fails without the Drop. The two-thread race has no deterministic
+    // test; the scratch race (two threads dropping the two clones off a barrier)
+    // leaked in 3 of 200,000 rounds before and takes the same path the weak test
+    // does.
     fn really_drop(&mut self) {
         match Arc::get_mut(&mut self.0) {
             None => unsafe { ManuallyDrop::drop(&mut self.0) },
@@ -1104,53 +1119,18 @@ where
         self.range_mut_cow(..)
     }
 
-    fn add_min_elts(&self, elts: &Chunk<K, V, SIZE>) -> Self {
-        match self {
-            Tree::Empty => Tree::create(&Tree::Empty, elts.clone(), &Tree::Empty),
-            Tree::Node(ref n) => {
-                Tree::bal(&n.left.add_min_elts(elts), n.elts().clone(), &n.right)
-            }
-        }
-    }
-
-    fn add_max_elts(&self, elts: &Chunk<K, V, SIZE>) -> Self {
-        match self {
-            Tree::Empty => Tree::create(&Tree::Empty, elts.clone(), &Tree::Empty),
-            Tree::Node(ref n) => {
-                Tree::bal(&n.left, n.elts().clone(), &n.right.add_max_elts(elts))
-            }
-        }
-    }
-
     // This is the same as create except it makes no assumption about the tree
     // heights or tree balance, so you can pass it anything, and it will return
     // a balanced tree.
-    fn join(
-        l: &Tree<K, V, SIZE>,
-        elts: &Chunk<K, V, SIZE>,
-        r: &Tree<K, V, SIZE>,
-    ) -> Self {
+    fn join(l: &Tree<K, V, SIZE>, elts: Chunk<K, V, SIZE>, r: &Tree<K, V, SIZE>) -> Self {
         match (l, r) {
-            (Tree::Empty, _) => r.add_min_elts(elts),
-            (_, Tree::Empty) => l.add_max_elts(elts),
-            (Tree::Node(ref ln), Tree::Node(ref rn)) => {
-                let (ln_height, rn_height) = (ln.height(), rn.height());
-                if ln_height > rn_height + 2 {
-                    Tree::bal(
-                        &ln.left,
-                        ln.elts().clone(),
-                        &Tree::join(&ln.right, elts, r),
-                    )
-                } else if rn_height > ln_height + 2 {
-                    Tree::bal(
-                        &Tree::join(l, elts, &rn.left),
-                        rn.elts().clone(),
-                        &rn.right,
-                    )
-                } else {
-                    Tree::create(l, elts.clone(), r)
-                }
+            (Tree::Node(ln), _) if ln.height() > r.height().saturating_add(3) => {
+                Tree::rotate(&ln.left, ln.elts().clone(), &Tree::join(&ln.right, elts, r))
             }
+            (_, Tree::Node(rn)) if rn.height() > l.height().saturating_add(3) => {
+                Tree::rotate(&Tree::join(l, elts, &rn.left), rn.elts().clone(), &rn.right)
+            }
+            (_, _) => Tree::rotate(l, elts, r),
         }
     }
 
@@ -1165,10 +1145,10 @@ where
             Tree::Node(ref n) => {
                 if vmax < n.min_key() {
                     let (ll, inter, rl) = n.left.split(vmin, vmax);
-                    (ll, inter, Tree::join(&rl, n.elts(), &n.right))
+                    (ll, inter, Tree::join(&rl, n.elts().clone(), &n.right))
                 } else if vmin > n.max_key() {
                     let (lr, inter, rr) = n.right.split(vmin, vmax);
-                    (Tree::join(&n.left, n.elts(), &lr), inter, rr)
+                    (Tree::join(&n.left, n.elts().clone(), &lr), inter, rr)
                 } else {
                     (n.left.clone(), Some(n.elts().clone()), n.right.clone())
                 }
@@ -1178,7 +1158,7 @@ where
 
     /// merge all the values in the root node of from into to, and
     /// return from with it's current root remove, and to with the
-    /// elements merged.
+    /// elements merged. f is passed from's value, then to's.
     fn merge_root_to<F>(
         from: &Tree<K, V, SIZE>,
         to: &Tree<K, V, SIZE>,
@@ -1203,7 +1183,7 @@ where
                         Tree::Node(_) => {
                             let elts = n.right.min_elts().unwrap();
                             let right = n.right.remove_min_elts();
-                            (Tree::join(&n.left, elts, &right), to)
+                            (Tree::join(&n.left, elts.clone(), &right), to)
                         }
                     }
                 }
@@ -1214,7 +1194,7 @@ where
     /// merge two trees, where f is run on the intersection. O(log(n)
     /// + m) where n is the size of the largest tree, and m is the number of
     /// intersecting chunks.
-    // CR claude for claude: [bug/high] `union`, `intersect` and `diff` hand the two
+    // XCR claude for claude: [bug/high] `union`, `intersect` and `diff` hand the two
     // values to `f` in an order that depends on the shape of the trees, so an `f`
     // that is not symmetric gives wrong values. The docs of `Map::union` name them
     // `v0` and `v1`, `v0` from `self`. Three places swap them:
@@ -1238,6 +1218,15 @@ where
     // `t0` first in every call (the two recursive calls of `intersect_int` compute
     // the same thing with their arguments the other way round), and tell
     // `merge_root_to` and `Chunk::intersect` which side is `t0`'s. (setop-order-01)
+    // 2026-12-02 claude: Fixed: Tree::union swaps the callback's values back when it
+    // merges t1's root into t0, Tree::intersect_int walks t0's part first, and
+    // Chunk::intersect indexes c0 and c1 by which is which and not by which is
+    // shorter. Map::union, intersect and diff now document (key, value in self, value
+    // in other). The rayon FromParallelIterator reduce relied on that order and is now
+    // later-wins as it says. Regression:
+    // tests::contract::set_operations_pass_the_value_of_self_first (self's values all
+    // 0, other's all 1, over six shapes of two maps; the callback asserts which is
+    // which and the results are checked against a BTreeMap).
     pub(crate) fn union<F>(
         t0: &Tree<K, V, SIZE>,
         t1: &Tree<K, V, SIZE>,
@@ -1259,19 +1248,22 @@ where
                         }
                         (l1, None, r1) => Tree::join(
                             &Tree::union(&n0.left, &l1, f),
-                            n0.elts(),
+                            n0.elts().clone(),
                             &Tree::union(&n0.right, &r1, f),
                         ),
                     }
                 } else {
                     match t0.split(n1.min_key(), n1.max_key()) {
                         (_, Some(_), _) => {
-                            let (t1, t0) = Tree::merge_root_to(&t1, &t0, f);
+                            let (t1, t0) =
+                                Tree::merge_root_to(&t1, &t0, &mut |k, v1, v0| {
+                                    f(k, v0, v1)
+                                });
                             Tree::union(&t0, &t1, f)
                         }
                         (l0, None, r0) => Tree::join(
                             &Tree::union(&l0, &n1.left, f),
-                            n1.elts(),
+                            n1.elts().clone(),
                             &Tree::union(&r0, &n1.right, f),
                         ),
                     }
@@ -1307,18 +1299,18 @@ where
                         Tree::intersect_int(t0, &Tree::concat(&l1, &r1), r, f)
                     } else if n0.min_key() >= &min_k && n0.max_key() <= &max_k {
                         let t0 = Tree::concat(&n0.left, &n0.right);
-                        let t1 = Tree::join(&l1, &elts, &r1);
+                        let t1 = Tree::join(&l1, elts, &r1);
                         Tree::intersect_int(&t0, &t1, r, f);
                     } else if n0.min_key() < &min_k {
-                        let tl = Tree::join(&n0.left, n0.elts(), &Tree::Empty);
+                        let tl = Tree::join(&n0.left, n0.elts().clone(), &Tree::Empty);
                         Tree::intersect_int(&tl, &l1, r, f);
-                        let tr = Tree::join(&Tree::Empty, &elts, &r1);
+                        let tr = Tree::join(&Tree::Empty, elts, &r1);
                         Tree::intersect_int(&n0.right, &tr, r, f);
                     } else {
-                        let tl = Tree::join(&l1, &elts, &Tree::Empty);
-                        Tree::intersect_int(&tl, &n0.left, r, f);
-                        let tr = Tree::join(&Tree::Empty, n0.elts(), &n0.right);
-                        Tree::intersect_int(&r1, &tr, r, f);
+                        let tl = Tree::join(&l1, elts, &Tree::Empty);
+                        Tree::intersect_int(&n0.left, &tl, r, f);
+                        let tr = Tree::join(&Tree::Empty, n0.elts().clone(), &n0.right);
+                        Tree::intersect_int(&tr, &r1, r, f);
                     }
                 }
             },
@@ -1448,7 +1440,64 @@ where
         }
     }
 
-    // CR claude for claude: [risk/low] Removals can leave a node whose subtrees
+    // `l` and `r` are balanced and their heights are within 3 of each other
+    fn rotate(
+        l: &Tree<K, V, SIZE>,
+        elts: Chunk<K, V, SIZE>,
+        r: &Tree<K, V, SIZE>,
+    ) -> Self {
+        let (hl, hr) = (l.height(), r.height());
+        debug_assert!(hl <= hr.saturating_add(3) && hr <= hl.saturating_add(3));
+        if hl > hr.saturating_add(2) {
+            match *l {
+                Tree::Empty => panic!("tree heights wrong"),
+                Tree::Node(ref ln) => {
+                    if ln.left.height() >= ln.right.height() {
+                        Tree::create(
+                            &ln.left,
+                            ln.elts().clone(),
+                            &Tree::create(&ln.right, elts, r),
+                        )
+                    } else {
+                        match ln.right {
+                            Tree::Empty => panic!("tree heights wrong"),
+                            Tree::Node(ref lrn) => Tree::create(
+                                &Tree::create(&ln.left, ln.elts().clone(), &lrn.left),
+                                lrn.elts().clone(),
+                                &Tree::create(&lrn.right, elts, r),
+                            ),
+                        }
+                    }
+                }
+            }
+        } else if hr > hl.saturating_add(2) {
+            match *r {
+                Tree::Empty => panic!("tree heights are wrong"),
+                Tree::Node(ref rn) => {
+                    if rn.right.height() >= rn.left.height() {
+                        Tree::create(
+                            &Tree::create(l, elts, &rn.left),
+                            rn.elts().clone(),
+                            &rn.right,
+                        )
+                    } else {
+                        match rn.left {
+                            Tree::Empty => panic!("tree heights are wrong"),
+                            Tree::Node(ref rln) => Tree::create(
+                                &Tree::create(l, elts, &rln.left),
+                                rln.elts().clone(),
+                                &Tree::create(&rln.right, rn.elts().clone(), &rn.right),
+                            ),
+                        }
+                    }
+                }
+            }
+        } else {
+            Tree::create(l, elts, r)
+        }
+    }
+
+    // XCR claude for claude: [risk/low] Removals can leave a node whose subtrees
     // differ in height by 3, which `Tree::invariant` rejects ("tree is unbalanced
     // 3"). The map stays right: in every case I saw, iteration was sorted and `get`
     // found every key. `bal` repairs a difference of at most 3 between `l` and `r`
@@ -1464,59 +1513,32 @@ where
     // `remove`, so the batch is not the only way in. The crate's own random tests
     // could hit this as a rare `invariant` panic. I have no fix to propose yet.
     // (bal-01)
+    // 2026-12-02 claude: Found and fixed. Tree::bal did one rotation, which repairs
+    // a height difference of at most 3, and two callers gave it more. (1)
+    // Tree::update_chunk rebuilds both subtrees with a batch each: a remove_many
+    // that empties a subtree handed bal heights 1 and 5 (an instrumented copy of the
+    // scratch fuzz counted 14 such calls in 1600 runs, all from update_chunk's three
+    // bal calls). (2) compact, which bal runs on its result, can pull a whole
+    // subtree up into one chunk: removing one key from a 3-node, 3-entry subtree
+    // left it 1 node, two levels shorter, and the caller's bal then saw a difference
+    // of 4. The old Tree::join had the same hole, since it was built on bal. Now
+    // Tree::rotate is the old single rotation (no compaction, heights within 3,
+    // debug_assert), Tree::join walks down the taller side until the heights are
+    // within 3 and rotates on the way back up, for any two balanced trees, and bal
+    // is join then compact. It did not compound in what I measured, but nothing
+    // bounded it. Regression: tests::balance::a_batch_empties_a_subtree and
+    // a_removal_compacts_a_subtree build the two shapes node by node and fail on the
+    // old bal with 'tree is unbalanced 4' and '3'; thin_then_remove_runs_4 and _8
+    // are the scratch fuzz. The scratch fuzz (12,000 runs) is clean.
+    // 2026-12-02 claude: Whether it compounds, measured on 2.1.6 (scratch: 300 runs
+    // of 4000 mixed inserts and removals, single and batch, on about 10,000 keys,
+    // walking every node after every op): at chunk 4, 2 runs went out of balance,
+    // the worst height difference was 3, and the longest stretch out of balance was
+    // 95 ops before later updates repaired it; at chunk 8, 1 run, 3, 13 ops; at
+    // chunk 32, none. It did not grow past 3 there (the hand-built shape reaches 4).
+    // With the fix, none at any size.
     fn bal(l: &Tree<K, V, SIZE>, elts: Chunk<K, V, SIZE>, r: &Tree<K, V, SIZE>) -> Self {
-        let (hl, hr) = (l.height(), r.height());
-        if hl > hr.saturating_add(2) {
-            match *l {
-                Tree::Empty => panic!("tree heights wrong"),
-                Tree::Node(ref ln) => {
-                    if ln.left.height() >= ln.right.height() {
-                        Tree::create(
-                            &ln.left,
-                            ln.elts().clone(),
-                            &Tree::create(&ln.right, elts, r),
-                        )
-                        .compact()
-                    } else {
-                        match ln.right {
-                            Tree::Empty => panic!("tree heights wrong"),
-                            Tree::Node(ref lrn) => Tree::create(
-                                &Tree::create(&ln.left, ln.elts().clone(), &lrn.left),
-                                lrn.elts().clone(),
-                                &Tree::create(&lrn.right, elts, r),
-                            )
-                            .compact(),
-                        }
-                    }
-                }
-            }
-        } else if hr > hl.saturating_add(2) {
-            match *r {
-                Tree::Empty => panic!("tree heights are wrong"),
-                Tree::Node(ref rn) => {
-                    if rn.right.height() >= rn.left.height() {
-                        Tree::create(
-                            &Tree::create(l, elts, &rn.left),
-                            rn.elts().clone(),
-                            &rn.right,
-                        )
-                        .compact()
-                    } else {
-                        match rn.left {
-                            Tree::Empty => panic!("tree heights are wrong"),
-                            Tree::Node(ref rln) => Tree::create(
-                                &Tree::create(l, elts, &rln.left),
-                                rln.elts().clone(),
-                                &Tree::create(&rln.right, rn.elts().clone(), &rn.right),
-                            )
-                            .compact(),
-                        }
-                    }
-                }
-            }
-        } else {
-            Tree::create(l, elts, r).compact()
-        }
+        Tree::join(l, elts, r).compact()
     }
 
     fn update_chunk<Q, D, F>(&self, chunk: Vec<(Q, D)>, f: &mut F) -> Self
@@ -1581,7 +1603,7 @@ where
         self.update_chunk(chunk, &mut |k, v, _| Some((k, v)))
     }
 
-    // CR claude for eric: [bug/low] `update_many` keeps the first of the entries that
+    // XCR claude for claude: [bug/low] `update_many` keeps the first of the entries that
     // share a key and drops the others unseen (a stable sort, then `dedup_by`), so
     // `insert_many` and `Map::from_iter` are first-wins:
     // `[(1, "first"), (2, "only"), (1, "second"), (1, "third")]` collects to
@@ -1590,6 +1612,13 @@ where
     // which it is. If first-wins is meant, the docs of `update_many`, `insert_many`
     // and `from_iter` should say so; if not, the dedup should keep the last.
     // (dup-keys-01)
+    // 2026-12-02 claude: Eric ruled (2026-12-02): 'The small things should be fixed.'
+    // Read by claude as the recommendation here, keep the last; he did not name it.
+    // Done: update_many's dedup swaps a later duplicate into the kept slot, and the
+    // docs of insert_many and update_many say the last one wins.
+    // 2026-12-02 claude: Regression: tests::contract::the_last_of_duplicate_keys_wins
+    // (collect, insert_many, update_many and a loop of insert_cow against a BTreeMap,
+    // with a key given three times) fails if the dedup keeps the first.
     pub(crate) fn update_many<Q, D, E, F>(&self, elts: E, f: &mut F) -> Self
     where
         E: IntoIterator<Item = (Q, D)>,
@@ -1600,7 +1629,13 @@ where
         let mut elts = {
             let mut v = elts.into_iter().collect::<Vec<(Q, D)>>();
             v.sort_by(|(ref k0, _), (ref k1, _)| k0.cmp(k1));
-            v.dedup_by(|t0, t1| t0.0 == t1.0);
+            v.dedup_by(|later, kept| {
+                let same = later.0 == kept.0;
+                if same {
+                    mem::swap(later, kept)
+                }
+                same
+            });
             v.into_iter()
         };
         let mut t = self.clone();
@@ -1633,7 +1668,6 @@ where
                 }
             },
             Tree::Node(ref mut tn) => {
-                // CR estokes: problem? doesn't use the pool. check chunk as well.
                 let tn = tn.make_mut();
                 let leaf = match (&tn.left, &tn.right) {
                     (&Tree::Empty, &Tree::Empty) => true,
@@ -1825,7 +1859,6 @@ where
         match self {
             Tree::Empty => None,
             Tree::Node(ref mut tn) => {
-                // CR estokes: validate this
                 let tn = tn.make_mut();
                 match tn.elts().get(k) {
                     Loc::NotPresent(_) => None,

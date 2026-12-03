@@ -346,7 +346,9 @@ where
     /// This will insert many elements at once, and is
     /// potentially a lot faster than inserting one by one,
     /// especially if the data is sorted. It is just a wrapper
-    /// around the more general update_many method.
+    /// around the more general update_many method. If a key appears
+    /// more than once in elts the last one wins, as it would
+    /// inserting one by one.
     ///
     /// #Examples
     ///```
@@ -389,7 +391,8 @@ where
     /// can produce a speedup of about 10x compared to
     /// inserting/updating one by one. In any case it should always be
     /// faster than inserting elements one by one, even with random
-    /// unsorted keys.
+    /// unsorted keys. If a key appears more than once in elts, f is
+    /// called only for the last one.
     ///
     /// #Examples
     /// ```
@@ -519,7 +522,8 @@ where
 
     /// Merge two maps together. Bindings that exist in both maps will
     /// be passed to f, which may elect to remove the binding by
-    /// returning None. This function runs in O(log(n) + m) time and
+    /// returning None. f is passed the key, the value in self, and
+    /// the value in other. This function runs in O(log(n) + m) time and
     /// space, where n is the size of the largest map, and m is the
     /// number of intersecting chunks. It will never be slower than
     /// calling update_many on the first map with an iterator over the
@@ -560,7 +564,8 @@ where
     /// intersection (by key) of two maps. The function f runs on each
     /// intersecting element, and has the option to omit elements from
     /// the intersection by returning None, or change the value any
-    /// way it likes. Runs in O(log(N) + M) time and space where N is
+    /// way it likes. f is passed the key, the value in self, and the
+    /// value in other. Runs in O(log(N) + M) time and space where N is
     /// the size of the smallest map, and M is the number of
     /// intersecting chunks.
     ///
@@ -592,7 +597,8 @@ where
     /// first. The function F is called for each intersecting element,
     /// and ultimately decides whether it appears in the result, for
     /// example, to compute a classical set diff, the function should
-    /// always return None.
+    /// always return None. F is passed the key, the value in self,
+    /// and the value in other.
     ///
     /// # Examples
     ///```

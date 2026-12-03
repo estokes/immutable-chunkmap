@@ -9,6 +9,35 @@
   of each chunk and stop where they meet. Walking from one end only
   was not affected
 
+* `update` of a key that is not in the map, with an `f` that returns
+  `None`, dropped every entry above that key in the same chunk from
+  the map it returned: up to 511 entries of a 512-entry chunk, with
+  no error. `update_cow`, `update_many` and `remove` were not affected
+
+* `union`, `intersect` and `diff` passed the two values to `f` in an
+  order that depended on the shape of the two trees. `f` now always
+  gets the key, the value in `self`, then the value in `other`, as
+  documented. An `f` that treats its two values alike, and every set
+  operation, saw no difference. rayon's `from_par_iter` uses that
+  order to keep the later of two entries with one key, and now does
+
+* with `pool`, a tree node could be freed without dropping its chunk,
+  which leaked the chunk's keys and values: whenever a `WeakMapRef`
+  or `WeakSetRef` was alive when the last strong reference went away
+  or when a `_cow` method copied the map, and rarely when two threads
+  dropped the last two clones of a map at the same moment
+
+* removals could leave the tree out of balance: a `remove_many` or
+  `update_many` that emptied most of a subtree, and a single removal
+  that let a sparse subtree compact into fewer levels. Lookups and
+  iteration stayed correct, but two sibling subtrees could differ in
+  height by 3 or 4 where the limit is 2, until later updates repaired
+  it. The rebalance now takes subtrees of any two heights
+
+* `insert_many`, `update_many` and `from_iter` keep the last of
+  several entries with one key, as inserting one by one and
+  `BTreeMap` do. They kept the first
+
 * a range's seek was linear in the size of the map, not logarithmic
   as documented: `range(k..)` entered every node below `k` before it
   yielded, and `range_mut_cow(k..)` copied each of them when the map
