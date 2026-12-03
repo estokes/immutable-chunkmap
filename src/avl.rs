@@ -911,7 +911,30 @@ where
                 }
             }
             let (place, node) = loop {
-                let top = *me.stack.last()?;
+                let Some(&top) = me.stack.last() else {
+                    // this end has opened every node inside the bounds that the
+                    // other has not
+                    // XCR claude for eric: [perf/low] When one end had found nothing
+                    // more to open, the other still held the root, and its next call
+                    // walked down the tree again, looking at the bounds all the way, to
+                    // find the same. From an outside review of 2.1.7. The review also
+                    // said the second walk could copy a second path of a shared map.
+                    // That did not reproduce: over every range tried, a map had the
+                    // same number of copied nodes with the second call and without it,
+                    // because on the way to a gap both ends enter the same nodes.
+                    // (walk-done-01)
+                    // 2026-12-03 claude: Fixed. An end that runs out, or that has
+                    // passed the other, empties the stack of the other too, so neither
+                    // end opens or compares anything more. What catches a regression:
+                    // `iter_ends::an_end_that_is_done_ends_the_other` counts the looks
+                    // at the bounds, and without the `clear` it fails, with 401 looks
+                    // by the second end after a walk of the whole map. Cost: none
+                    // measured. Cycles and instructions an element of `iter_mut_cow`,
+                    // forward, backward and alternating ends, are the same with the two
+                    // `clear`s and without them.
+                    other.stack.clear();
+                    return None;
+                };
                 if me.fresh {
                     me.fresh = Self::push_child(bounds, &mut me.stack, top, near);
                     continue;
@@ -975,6 +998,12 @@ where
             // same code differ by, which is up to 25%, except alternating ends at 512
             // a chunk, 1.00 to 1.19. A leaner form, one place for each cursor and
             // none on the stack, was not built.
+            // 2026-12-03 claude: After (walk-empty-01) and (walk-done-01), made the
+            // same day, the cost of this fix is less than the note above says. A
+            // mutable seek is 45 to 65 instructions more than before the fix, not 100
+            // to 130 (1482 to 1546 at 32 a chunk, 828 to 873 at 512), and within 1% in
+            // cycles. Alternating ends at 512 a chunk is still 1.00 to 1.19 ns an
+            // element in the same binary.
             match other.elts.take() {
                 Some((at, elts)) if at == place => *ends = Ends::Met(elts),
                 at => {
@@ -985,9 +1014,34 @@ where
                     other.elts = at;
                     if passed {
                         me.stack.clear();
+                        other.stack.clear();
                         return None;
                     }
-                    me.elts = Some((place, node.open(Self::trim(bounds, &node))));
+                    // XCR claude for eric: [perf/low] A range that falls between two
+                    // keys of one chunk passes `within` for that node and `trim` gives
+                    // an empty range, yet `NodeMut::open` still called
+                    // `Chunk::range_mut_cow`, whose `make_mut` copies a shared chunk to
+                    // yield nothing from it. From an outside review of 2.1.7, which
+                    // proposed that `Chunk::range_mut_cow` return an empty iterator for
+                    // an empty range. (walk-empty-01)
+                    // 2026-12-03 claude: Fixed here and not in `Chunk::range_mut_cow`:
+                    // a node with nothing inside the bounds is not opened, so its chunk
+                    // is never asked for. The check was tried in `Chunk::range_mut_cow`
+                    // first, as an early return and as one `zip` of two chosen slices.
+                    // Both cost a cycle an element walking forward at 512 a chunk (3.6
+                    // to 4.6, with the same 16.6 instructions) and about three more
+                    // branch misses in a hundred elements alternating ends at 32 a
+                    // chunk. Here it costs nothing measured, and the forward walk runs
+                    // three instructions an element fewer (16.6 to 13.6 at 512, 21.9 to
+                    // 18.9 at 32). Counted with perf stat on one P-core, box quiet, 200
+                    // walks of a million u64, each kind in a process of its own. What
+                    // catches a regression:
+                    // `contract::what_changes_nothing_clones_no_value` fails with
+                    // "range_mut_cow of 1 in 2" without the check.
+                    let elts = Self::trim(bounds, &node);
+                    if !elts.is_empty() {
+                        me.elts = Some((place, node.open(elts)));
+                    }
                 }
             }
         }

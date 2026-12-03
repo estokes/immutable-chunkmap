@@ -1748,6 +1748,57 @@ mod iter_ends {
             }
         }
     }
+
+    /// Once one end has said the walk is over the other says so too, without
+    /// another look at the bounds.
+    #[test]
+    fn an_end_that_is_done_ends_the_other() {
+        let len = if cfg!(miri) { 23 } else { 257 };
+        let last = 2 * len - 2;
+        let mut ranges = Vec::from([
+            (Unbounded, Unbounded),
+            (Unbounded, Excluded(0)),
+            (Excluded(last), Unbounded),
+            (Included(len), Included(len + 9)),
+        ]);
+        for k in (0..last).step_by(if cfg!(miri) { 6 } else { 2 }) {
+            ranges.extend([
+                (Included(k), Excluded(k)),
+                (Excluded(k), Excluded(k + 2)),
+                (Included(k + 1), Included(k + 1)),
+                (Included(k), Included(k + 2)),
+            ]);
+        }
+        for range in ranges {
+            for front_first in [true, false] {
+                let looks = Cell::new(0);
+                let turn = |n| {
+                    looks.set(n);
+                    false
+                };
+                let mut m = map(len);
+                let mut it = m.range_mut_cow(Moving {
+                    ranges: [range; 2],
+                    looks: Cell::new(0),
+                    turn: &turn,
+                });
+                if front_first {
+                    while it.next().is_some() {}
+                } else {
+                    while it.next_back().is_some() {}
+                }
+                let before = looks.get();
+                for _ in 0..2 {
+                    assert!(if front_first {
+                        it.next_back().is_none()
+                    } else {
+                        it.next().is_none()
+                    });
+                }
+                assert_eq!(looks.get(), before, "{range:?}, front {front_first}");
+            }
+        }
+    }
 }
 
 mod contract {
@@ -1856,6 +1907,48 @@ mod contract {
         }
     }
 
+    /// An update that leaves the map as it was, and a walk of a range with
+    /// nothing in it, clone no value, whether the map is shared or not.
+    #[test]
+    fn what_changes_nothing_clones_no_value() {
+        static CLONES: AtomicIsize = AtomicIsize::new(0);
+        #[derive(Debug)]
+        struct Counted;
+        impl Clone for Counted {
+            fn clone(&self) -> Self {
+                CLONES.fetch_add(1, SeqCst);
+                Counted
+            }
+        }
+        type C = Map<i32, Counted, 4>;
+        fn clones(f: impl FnOnce()) -> isize {
+            let before = CLONES.load(SeqCst);
+            f();
+            CLONES.load(SeqCst) - before
+        }
+        for len in [1, 2, 3, 4, 5, 9, 40] {
+            let mut one_by_one = C::new();
+            for i in 0..len {
+                one_by_one.insert_cow(2 * i, Counted);
+            }
+            let collected: C = (0..len).map(|i| (2 * i, Counted)).collect();
+            for m in [one_by_one, collected] {
+                for k in (-1..=2 * len).filter(|k| m.get(k).is_none()) {
+                    let n = clones(|| drop(m.update(k, (), |_, (), _| None)));
+                    assert_eq!(n, 0, "update of {k} in {len}");
+                    let mut cow = m.clone();
+                    let n = clones(|| drop(cow.update_cow(k, (), |_, (), _| None)));
+                    assert_eq!(n, 0, "update_cow of {k} in {len}");
+                    let n = clones(|| {
+                        let mut it = cow.range_mut_cow(k..=k);
+                        assert!(it.next().is_none() && it.next_back().is_none())
+                    });
+                    assert_eq!(n, 0, "range_mut_cow of {k} in {len}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_last_of_duplicate_keys_wins() {
         let pairs: Vec<(i32, i32)> = (0..200).map(|i| (i * 7 % 23, i)).collect();
@@ -1921,7 +2014,7 @@ mod contract {
 /// What a map does when a key's or a value's `Drop` or `Clone` panics
 mod unwind {
     extern crate std;
-    use crate::map::Map;
+    use crate::map::{Map, NodeRef};
     use core::{
         cmp::Ordering,
         sync::atomic::{AtomicUsize, Ordering::Relaxed},
@@ -2005,13 +2098,19 @@ mod unwind {
         fn c(id: usize) -> Canary {
             Canary::new(id)
         }
-        let ops: [fn(&mut M); 6] = [
+        let ops: [fn(&mut M); 9] = [
             |m| drop(m.insert_cow(c(LEN + 1), c(0))),
             |m| drop(m.remove_cow(&c(LEN))),
             |m| *m.get_or_insert_cow(c(LEN + 1), || c(0)) = c(1),
             |m| *m = m.insert(c(LEN + 1), c(0)).0,
             |m| *m = m.remove(&c(LEN)).0,
             |m| *m = m.insert_many((0..8).map(|k| (c(2 * k + 1), c(k)))),
+            |m| m.iter_mut_cow().for_each(drop),
+            |m| m.range_mut_cow(c(LEN / 2)..c(LEN)).rev().for_each(drop),
+            |m| {
+                let mut it = m.iter_mut_cow();
+                while it.next().is_some() && it.next_back().is_some() {}
+            },
         ];
         for (i, op) in ops.iter().enumerate() {
             let mut fuse = 0;
@@ -2032,6 +2131,55 @@ mod unwind {
             }
             assert!(fuse > 0, "op {} cloned nothing", i);
         }
+    }
+
+    /// A map that shares a node's chunk with another map drops, of that node,
+    /// only its two keys, so one of those is the first to panic. `touch` is the
+    /// key whose value the map replaces, to have nodes of its own.
+    #[test]
+    fn a_panic_in_the_drop_of_a_nodes_key_strands_nothing() {
+        const LEN: usize = if cfg!(miri) { 24 } else { 100 };
+        type M = Map<Canary, Canary, 4>;
+        fn own_keys(
+            n: Option<NodeRef<'_, Canary, Canary, 4>>,
+            touch: usize,
+            f: &mut impl FnMut(usize),
+        ) {
+            if let Some(n) = n.filter(|n| n.strong_count() == 1) {
+                if n.pairs().all(|(k, _)| k.0 != touch) {
+                    let mut keys = n.pairs().map(|(k, _)| k.0);
+                    f(keys.next().unwrap());
+                    keys.last().into_iter().for_each(&mut *f)
+                }
+                own_keys(n.left(), touch, f);
+                own_keys(n.right(), touch, f);
+            }
+        }
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let mut first = 0;
+        for touch in [0, LEN / 2, LEN - 1] {
+            for armed in 0..LEN {
+                let shared: M = (0..LEN)
+                    .map(|k| (Canary::new(k), Canary::new(LEN + k)))
+                    .collect();
+                let mut m = shared.clone();
+                drop(m.insert_cow(Canary::new(touch), Canary::new(2 * LEN)));
+                let mut is_a_nodes_key = false;
+                own_keys(m.root(), touch, &mut |k| is_a_nodes_key |= k == armed);
+                ARMED.store(armed, Relaxed);
+                let caught = catch_unwind(AssertUnwindSafe(|| drop(m)));
+                ARMED.store(usize::MAX, Relaxed);
+                if is_a_nodes_key {
+                    assert!(caught.is_err(), "armed {}, touch {}", armed, touch);
+                    first += 1
+                }
+                shared.invariant();
+                assert_eq!(shared.len(), LEN);
+                drop(shared);
+                assert_eq!(LIVE.load(Relaxed), 0, "armed {armed}, touch {touch}");
+            }
+        }
+        assert!(first > 0);
     }
 
     #[test]

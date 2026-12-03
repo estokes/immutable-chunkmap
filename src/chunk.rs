@@ -271,6 +271,41 @@ where
         }
     }
 
+    // where an update of `k` goes: a leaf with room takes a key beyond its ends
+    // XCR claude for eric: [perf/low] `Chunk::update` and `Chunk::update_mut` copied
+    // a leaf with room when the key was beyond its ends and `f` declined to add
+    // it: `update` built a whole new chunk, and `update_mut` called `make_mut`
+    // before it asked `f`, which copies a shared chunk. Only `Loc::NotPresent`
+    // asked `f` first. From an outside review of 2.1.7, which noted it is
+    // older than this release and not a bug. A key beyond the ends of a leaf
+    // with room is `Loc::NotPresent(0)` or `Loc::NotPresent(len)`: with room
+    // nothing overflows, so that arm did the same inserts as the two arms it
+    // replaces. (chunk-slot-01)
+    // 2026-12-03 claude: Fixed. `Chunk::slot` makes a key beyond the ends of a leaf
+    // with room `Loc::NotPresent(0)` or `Loc::NotPresent(len)`, and `update` and
+    // `update_mut` look the key up through it. `f` is asked before anything is
+    // copied, and the two arms each of them had for this case are gone. What
+    // catches a regression: `contract::what_changes_nothing_clones_no_value` fails
+    // with "update of -1 in 1" on the old `update`, and with "update_cow of -1 in
+    // 1" when `update_mut` calls `make_mut` before `f`.
+    // `update_of_an_absent_key_changes_nothing_else` and the tests against a model
+    // cover what the one arm now inserts. Timed against the commit before, one
+    // P-core, box quiet, ns an insert: `insert` and `insert_cow` of 200000
+    // ascending and descending keys into an empty map are within 1% at 32 and at
+    // 512 a chunk (ascending `insert_cow` 146.4 and 147.0, and 87.3 and 87.7);
+    // `insert`, `insert_cow`, `remove` and `remove_cow` of a million random keys
+    // are the same or up to 3% faster.
+    fn slot<Q: Ord>(&self, k: &Q, leaf: bool) -> Loc
+    where
+        K: Borrow<Q>,
+    {
+        match self.get(k) {
+            Loc::InLeft if leaf && self.len() < SIZE => Loc::NotPresent(0),
+            Loc::InRight if leaf && self.len() < SIZE => Loc::NotPresent(self.len()),
+            loc => loc,
+        }
+    }
+
     // invariant: chunk is sorted and deduped
     pub(crate) fn update_chunk<Q, D, F>(
         &self,
@@ -470,7 +505,7 @@ where
         K: Borrow<Q>,
         F: FnMut(Q, D, Option<(&K, &V)>) -> Option<(K, V)>,
     {
-        match self.get(&q) {
+        match self.slot(&q, leaf) {
             Loc::Here(i) => {
                 let mut elts = Chunk::empty();
                 let inner = Arc::get_mut(&mut elts.0).unwrap();
@@ -520,42 +555,8 @@ where
                     }
                 }
             },
-            loc @ Loc::InLeft | loc @ Loc::InRight => {
-                if !leaf || self.len() == SIZE {
-                    match loc {
-                        Loc::InLeft => Update::UpdateLeft(q, d),
-                        Loc::InRight => Update::UpdateRight(q, d),
-                        Loc::Here(..) | Loc::NotPresent(..) => unreachable!(),
-                    }
-                } else {
-                    let mut elts = Chunk::empty();
-                    let inner = Arc::get_mut(&mut elts.0).unwrap();
-                    match loc {
-                        Loc::InLeft => {
-                            if let Some((k, v)) = f(q, d, None) {
-                                inner.keys.push(k);
-                                inner.vals.push(v);
-                            }
-                            inner.keys.extend(self.keys[0..self.len()].iter().cloned());
-                            inner.vals.extend(self.vals[0..self.len()].iter().cloned());
-                        }
-                        Loc::InRight => {
-                            inner.keys.extend(self.keys[0..self.len()].iter().cloned());
-                            inner.vals.extend(self.vals[0..self.len()].iter().cloned());
-                            if let Some((k, v)) = f(q, d, None) {
-                                inner.keys.push(k);
-                                inner.vals.push(v);
-                            }
-                        }
-                        _ => unreachable!("bug"),
-                    };
-                    Update::Updated {
-                        elts,
-                        overflow: None,
-                        previous: None,
-                    }
-                }
-            }
+            Loc::InLeft => Update::UpdateLeft(q, d),
+            Loc::InRight => Update::UpdateRight(q, d),
         }
     }
 
@@ -571,7 +572,7 @@ where
         K: Borrow<Q>,
         F: FnMut(Q, D, Option<(&K, &V)>) -> Option<(K, V)>,
     {
-        match self.get(&q) {
+        match self.slot(&q, leaf) {
             Loc::Here(i) => match f(q, d, Some((&self.keys[i], &self.vals[i]))) {
                 Some((k, v)) => {
                     let inner = self.make_mut();
@@ -614,36 +615,8 @@ where
                     previous: None,
                 },
             },
-            loc @ Loc::InLeft | loc @ Loc::InRight => {
-                if !leaf || self.len() == SIZE {
-                    match loc {
-                        Loc::InLeft => MutUpdate::UpdateLeft(q, d),
-                        Loc::InRight => MutUpdate::UpdateRight(q, d),
-                        Loc::Here(..) | Loc::NotPresent(..) => unreachable!(),
-                    }
-                } else {
-                    let inner = self.make_mut();
-                    match loc {
-                        Loc::InLeft => {
-                            if let Some((k, v)) = f(q, d, None) {
-                                inner.keys.insert(0, k);
-                                inner.vals.insert(0, v);
-                            }
-                        }
-                        Loc::InRight => {
-                            if let Some((k, v)) = f(q, d, None) {
-                                inner.keys.push(k);
-                                inner.vals.push(v);
-                            }
-                        }
-                        _ => unreachable!("bug"),
-                    };
-                    MutUpdate::Updated {
-                        overflow: None,
-                        previous: None,
-                    }
-                }
-            }
+            Loc::InLeft => MutUpdate::UpdateLeft(q, d),
+            Loc::InRight => MutUpdate::UpdateRight(q, d),
         }
     }
 
