@@ -201,8 +201,9 @@ fn drain_deferred(tag: usize) {
 }
 
 fn pack_height_and_size(height: u8, size: usize) -> u64 {
+    let size = size as u64;
     assert!((size & 0x00ffffff_ffffffff) == size);
-    ((height as u64) << 56) | (size as u64)
+    ((height as u64) << 56) | size
 }
 
 #[cfg(feature = "pool")]

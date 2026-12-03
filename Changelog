@@ -23,6 +23,10 @@
 * `Iter` and `IterMut` are one walk. A full walk of a million u64 in
   512-entry chunks took 1.8 ns an element and takes 0.75
 
+* build for 32 bit targets from a checkout or a path dependency: a
+  size mask too large for a 32 bit usize was a hard error there.
+  Builds from crates.io were not affected
+
 2.1.6
 
 * `insert_many`, `update_many` and `from_iter` took their sorted input a
