@@ -38,7 +38,7 @@
   tree nodes, though their nodes differ in size: the larger written
   into the smaller ran past the end of its allocation. The cause was in
   poolshark, which gave both one discriminant; `pool` now requires
-  poolshark 0.2.11, where a zero sized parameter has its own encoding
+  poolshark 0.2.12, where a zero sized parameter has its own encoding
 
 * removals could leave the tree out of balance: a `remove_many` or
   `update_many` that emptied most of a subtree, and a single removal
@@ -55,15 +55,15 @@
   as documented: `range(k..)` entered every node below `k` before it
   yielded, and `range_mut_cow(k..)` copied each of them when the map
   was shared. `m.range(k..).next()` on a map of a million u64 in
-  32-entry chunks took 120 us and takes 130 ns
+  32-entry chunks took 120 us and now takes 130 ns
 
 * a range no longer compares each element with its bounds. It finds
   the elements of a chunk that are in range once, when it reaches the
   chunk. A bounded walk over String keys took 5 to 6 ns an element
-  and takes under 3
+  and now takes under 3
 
 * `Iter` and `IterMut` are one walk. A full walk of a million u64 in
-  512-entry chunks took 1.8 ns an element and takes 0.75
+  512-entry chunks took 1.8 ns an element and now takes 0.75
 
 * build for 32 bit targets from a checkout or a path dependency: a
   size mask too large for a 32 bit usize was a hard error there.
