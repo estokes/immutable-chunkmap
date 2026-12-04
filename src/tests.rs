@@ -2320,3 +2320,63 @@ mod balance {
         }
     }
 }
+
+mod non_total_ord {
+    use crate::map::Map;
+    use core::cmp::Ordering;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Bad(i64);
+
+    impl PartialOrd for Bad {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl Ord for Bad {
+        fn cmp(&self, other: &Self) -> Ordering {
+            match ((self.0.wrapping_mul(2654435761)
+                .wrapping_add(other.0.wrapping_mul(40503))
+                .wrapping_add(self.0.wrapping_mul(other.0).wrapping_mul(977)))
+                / 13)
+                % 3
+            {
+                0 => Ordering::Less,
+                1 | -1 => Ordering::Greater,
+                _ => Ordering::Equal,
+            }
+        }
+    }
+
+    fn exercise<const SIZE: usize>() {
+        let mut m: Map<Bad, i64, SIZE> = Map::new();
+        let mut n: Map<Bad, i64, SIZE> = Map::new();
+        let mut mc: Map<Bad, i64, SIZE> = Map::new();
+        let mut nc: Map<Bad, i64, SIZE> = Map::new();
+        m = m.insert(Bad(100000), 0).0;
+        n = n.insert(Bad(100000), 0).0;
+        mc.insert_cow(Bad(100000), 0);
+        nc.insert_cow(Bad(100000), 0);
+        for i in 0..200 {
+            m = m.insert(Bad(i), i).0;
+            n = n.insert(Bad(i * 31 + 7), i).0;
+            mc.insert_cow(Bad(i), i);
+            nc.insert_cow(Bad(i * 31 + 7), i);
+        }
+        assert!(m.len() > 0);
+        assert!(mc.len() > 0);
+        let u = m.union(&n, |_, _, v1| Some(*v1));
+        assert!(u.len() > 0);
+        for i in 0..50 {
+            m = m.remove(&Bad(i)).0;
+            mc.remove_cow(&Bad(i));
+        }
+    }
+
+    #[test]
+    fn non_total_ord_updates_and_union_do_not_panic() {
+        exercise::<4>();
+        exercise::<64>();
+    }
+}

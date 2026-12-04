@@ -264,6 +264,8 @@ where
                 (Ordering::Greater, Ordering::Less) => {
                     match self.keys.binary_search_by_key(&k, |k| k.borrow()) {
                         Result::Ok(i) => Loc::Here(i),
+                        Result::Err(0) => Loc::InLeft,
+                        Result::Err(i) if i == len => Loc::InRight,
                         Result::Err(i) => Loc::NotPresent(i),
                     }
                 }
@@ -403,7 +405,7 @@ where
                                     }
                                 }
                                 // self[i] was replaced or deleted, skip it
-                                m += 1;
+                                m = m.max(i + 1);
                             }
                             Loc::NotPresent(i) => {
                                 copy_up_to(self, inner, &mut overflow_right, &mut m, i);
