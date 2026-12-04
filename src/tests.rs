@@ -1103,13 +1103,6 @@ fn test_deeply_nested_map_drop() {
         .expect("deep nested map drop overflowed the stack");
 }
 
-// A deeply nested map dropped by a TLS destructor DURING THREAD
-// TEARDOWN. The drop guard must keep working there: DROP_DEPTH is a
-// const-init no-destructor TLS (accessible while other TLS
-// destructors run) and the deferred queue is a global — a TLS queue's
-// own destructor could run before SLOT's, and the old fallback for
-// that case recursed unbounded and overflowed the stack (aborting the
-// process, not just failing the test).
 #[cfg(feature = "pool")]
 #[test]
 fn test_deeply_nested_map_drop_at_thread_teardown() {
@@ -1143,17 +1136,6 @@ fn test_deeply_nested_map_drop_at_thread_teardown() {
         .expect("teardown drop of deep nested map overflowed the stack");
 }
 
-// A K/V destructor that PANICS mid-destruction must not break the
-// drop machinery: the DepthGuard restores DROP_DEPTH and drains the
-// deferred queue during the unwind. Without it the depth stays
-// inflated — the outermost drain never runs again on the thread, so
-// every node deferred afterwards (and any queued at panic time)
-// leaks. And when MANY deferred nodes panic, each is caught
-// individually and the first panic resumes after the drain — several
-// panicking entries must not double-panic (abort) the process. LIVE
-// counts every Canary not yet dropped; it must reach zero after each
-// catch_unwind, and the thread must remain able to destroy another
-// deep map.
 #[cfg(feature = "pool")]
 #[test]
 fn test_panic_during_nested_map_drop() {
@@ -1203,26 +1185,213 @@ fn test_panic_during_nested_map_drop() {
     std::thread::Builder::new()
         .stack_size(1024 * 1024)
         .spawn(move || {
-            // bomb in the recursive region (depth < MAX_DROP_DEPTH)
             let v = build(100, 1000);
             assert!(catch_unwind(AssertUnwindSafe(|| drop(v))).is_err());
             assert_eq!(LIVE.load(Ordering::Relaxed), 0);
-            // bomb deep in the deferred region
             let v = build(100_000, 200_000);
             assert!(catch_unwind(AssertUnwindSafe(|| drop(v))).is_err());
             assert_eq!(LIVE.load(Ordering::Relaxed), 0);
-            // bombs all through the deferred region: every deferred
-            // segment's drop panics, each caught by the drain
             let v = build(100_000, 500);
             assert!(catch_unwind(AssertUnwindSafe(|| drop(v))).is_err());
             assert_eq!(LIVE.load(Ordering::Relaxed), 0);
-            // and the machinery still works afterwards
             drop(build(500_000, 0));
             assert_eq!(LIVE.load(Ordering::Relaxed), 0);
         })
         .expect("spawn")
         .join()
         .expect("panic during nested drop broke the drop machinery");
+}
+
+#[cfg(feature = "pool")]
+#[test]
+fn test_deeply_nested_map_drop_with_weak_refs() {
+    #[allow(dead_code)]
+    #[derive(Clone)]
+    enum Nest {
+        Leaf,
+        M(crate::map::Map<usize, Nest, 8>),
+    }
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            let mut weaks = alloc::vec::Vec::new();
+            let mut v = Nest::Leaf;
+            for _ in 0..100_000 {
+                let (m, _) = crate::map::Map::<usize, Nest, 8>::new().insert(0, v);
+                weaks.push(m.downgrade());
+                v = Nest::M(m);
+            }
+            drop(v);
+            assert!(weaks.iter().all(|w| w.upgrade().is_none()));
+        })
+        .expect("spawn")
+        .join()
+        .expect("deep nested map drop with weak refs overflowed the stack");
+}
+
+#[cfg(feature = "pool")]
+#[test]
+fn test_nested_map_drop_preserves_lifetimes_and_drop_order() {
+    use core::{
+        cell::{Cell, Ref, RefCell},
+        future::Future,
+        pin::Pin,
+        task::{Context, Poll, Waker},
+    };
+    use std::{rc::Rc, sync::Arc, task::Wake};
+
+    struct BorrowDrop<'a>(&'a Cell<usize>);
+    impl Clone for BorrowDrop<'_> {
+        fn clone(&self) -> Self {
+            Self(self.0)
+        }
+    }
+    impl Drop for BorrowDrop<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    struct LocalDrop(bool);
+    impl Clone for LocalDrop {
+        fn clone(&self) -> Self {
+            Self(self.0)
+        }
+    }
+    impl Drop for LocalDrop {
+        fn drop(&mut self) {
+            if self.0 {
+                let local = Cell::new(0usize);
+                let mut m = crate::map::Map::<usize, BorrowDrop<'_>, 4>::new();
+                m.insert_cow(0, BorrowDrop(&local));
+                drop(m);
+                assert_eq!(local.get(), 1);
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    #[derive(Clone)]
+    enum NestLocal {
+        Leaf(LocalDrop),
+        M(crate::map::Map<usize, NestLocal, 4>),
+    }
+
+    struct YieldOnce(bool);
+    impl Future for YieldOnce {
+        type Output = ();
+        fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+            if self.0 {
+                Poll::Ready(())
+            } else {
+                self.0 = true;
+                Poll::Pending
+            }
+        }
+    }
+
+    struct NoopWake;
+    impl Wake for NoopWake {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    struct CloneRef<'a>(Ref<'a, usize>);
+    impl Clone for CloneRef<'_> {
+        fn clone(&self) -> Self {
+            Self(Ref::clone(&self.0))
+        }
+    }
+
+    struct GuardedOrder<'a> {
+        map: Option<crate::map::Map<usize, CloneRef<'a>, 4>>,
+        cell: &'a RefCell<usize>,
+    }
+    impl<'a> Clone for GuardedOrder<'a> {
+        fn clone(&self) -> Self {
+            Self {
+                map: self.map.clone(),
+                cell: self.cell,
+            }
+        }
+    }
+    impl Drop for GuardedOrder<'_> {
+        fn drop(&mut self) {
+            self.map = None;
+            *self.cell.borrow_mut() += 1;
+        }
+    }
+
+    #[allow(dead_code)]
+    #[derive(Clone)]
+    enum NestOrder<'a> {
+        Leaf(GuardedOrder<'a>),
+        M(crate::map::Map<usize, NestOrder<'a>, 4>),
+    }
+
+    struct AssertDroppedFirst(Cell<usize>);
+    impl Drop for AssertDroppedFirst {
+        fn drop(&mut self) {
+            assert_eq!(self.0.get(), 1);
+        }
+    }
+
+    #[allow(dead_code)]
+    #[derive(Clone)]
+    enum NestFut {
+        Leaf(Rc<RefCell<Option<Pin<Box<dyn Future<Output = ()>>>>>>),
+        M(crate::map::Map<usize, NestFut, 4>),
+    }
+
+    const DEPTH: usize = if cfg!(miri) { 300 } else { 10_000 };
+
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            // 1. Stack-local borrow dropped inside a deep leaf Drop.
+            let mut v = NestLocal::Leaf(LocalDrop(true));
+            for _ in 0..DEPTH {
+                let (m, _) = crate::map::Map::<usize, NestLocal, 4>::new().insert(0, v);
+                v = NestLocal::M(m);
+            }
+            drop(v);
+
+            // 2. Self-referential async fn future polled before any drop, then dropped deep.
+            let mut fut: Pin<Box<dyn Future<Output = ()>>> = Box::pin(async move {
+                let local = AssertDroppedFirst(Cell::new(0));
+                let mut m = crate::map::Map::<usize, BorrowDrop<'_>, 4>::new();
+                m.insert_cow(0, BorrowDrop(&local.0));
+                YieldOnce(false).await;
+                drop(m);
+            });
+            let waker = Waker::from(Arc::new(NoopWake));
+            let mut cx = Context::from_waker(&waker);
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            let mut v = NestFut::Leaf(Rc::new(RefCell::new(Some(fut))));
+            for _ in 0..DEPTH {
+                let (m, _) = crate::map::Map::<usize, NestFut, 4>::new().insert(0, v);
+                v = NestFut::M(m);
+            }
+            drop(v);
+
+            // 3. Drop order: RefCell borrow in a map must release before the next statement.
+            let cell = RefCell::new(0usize);
+            let mut inner = crate::map::Map::<usize, CloneRef<'_>, 4>::new();
+            inner.insert_cow(0, CloneRef(cell.borrow()));
+            let mut v = NestOrder::Leaf(GuardedOrder {
+                map: Some(inner),
+                cell: &cell,
+            });
+            for _ in 0..DEPTH {
+                let (m, _) =
+                    crate::map::Map::<usize, NestOrder<'_>, 4>::new().insert(0, v);
+                v = NestOrder::M(m);
+            }
+            drop(v);
+            assert_eq!(*cell.borrow(), 1);
+        })
+        .expect("spawn")
+        .join()
+        .expect("nested map drop lifetime/order test failed");
 }
 
 mod structure {
@@ -2009,6 +2178,54 @@ mod contract {
         drop(m);
         assert_eq!(LIVE.load(SeqCst), 0);
     }
+
+    #[test]
+    fn weak_set_ref_aliases_match_set_aliases() {
+        use crate::set::{SetL, SetM, SetS, WeakSetRefL, WeakSetRefM, WeakSetRefS};
+        let s: SetS<i32> = SetS::new().insert(1).0;
+        let ws: WeakSetRefS<i32> = s.downgrade();
+        assert_eq!(ws.upgrade().unwrap().len(), 1);
+        let m: SetM<i32> = SetM::new().insert(1).0;
+        let wm: WeakSetRefM<i32> = m.downgrade();
+        assert_eq!(wm.upgrade().unwrap().len(), 1);
+        let l: SetL<i32> = SetL::new().insert(1).0;
+        let wl: WeakSetRefL<i32> = l.downgrade();
+        assert_eq!(wl.upgrade().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unsized_queries_and_diff_without_debug() {
+        use crate::set::Set;
+        use alloc::string::{String, ToString};
+
+        let mut m: Map<String, i32, 4> = Map::new();
+        m.insert_cow("foo".to_string(), 1);
+        assert_eq!(m["foo"], 1);
+        m["foo"] = 2;
+        assert_eq!(m["foo"], 2);
+        let (m2, prev) = m.remove("foo");
+        assert_eq!(prev, Some(2));
+        assert_eq!(m2.len(), 0);
+        assert_eq!(m.remove_cow("foo"), Some(2));
+        assert_eq!(m.len(), 0);
+
+        let mut s: Set<String, 4> = Set::new();
+        s.insert_cow("foo".to_string());
+        let (s2, removed) = s.remove("foo");
+        assert!(removed);
+        assert_eq!(s2.len(), 0);
+        assert!(s.remove_cow("foo"));
+        assert_eq!(s.len(), 0);
+
+        #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+        struct NoDebug(i32);
+        let a: Map<NoDebug, NoDebug, 4> = Map::new().insert(NoDebug(1), NoDebug(10)).0;
+        let b: Map<NoDebug, NoDebug, 4> = Map::new().insert(NoDebug(1), NoDebug(20)).0;
+        assert_eq!(a.diff(&b, |_, _, _| None).len(), 0);
+        let sa: Set<NoDebug, 4> = Set::new().insert(NoDebug(1)).0;
+        let sb: Set<NoDebug, 4> = Set::new().insert(NoDebug(1)).0;
+        assert_eq!(sa.diff(&sb).len(), 0);
+    }
 }
 
 /// What a map does when a key's or a value's `Drop` or `Clone` panics
@@ -2206,6 +2423,41 @@ mod unwind {
             }
         }
     }
+
+    #[test]
+    fn a_panic_in_cow_removal_leaves_a_valid_tree() {
+        use crate::map::NodeHandle;
+        type M = Map<Canary, Canary, 4>;
+        type H = NodeHandle<Canary, Canary, 4>;
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let build = || {
+            let left = Some(unsafe {
+                H::create(None, [(Canary::new(0), Canary::new(10))], None)
+            });
+            let right = Some(unsafe {
+                H::create(None, [(Canary::new(2), Canary::new(12))], None)
+            });
+            M::from_root(Some(unsafe {
+                H::create(left, [(Canary::new(1), Canary::new(11))], right)
+            }))
+        };
+
+        for op in [
+            |m: &mut M| drop(m.remove_cow(&Canary::new(1))),
+            |m: &mut M| drop(m.update_cow(Canary::new(1), (), |_, _, _| None)),
+        ] {
+            let mut m = build();
+            FUSE.store(0, Relaxed);
+            let caught = catch_unwind(AssertUnwindSafe(|| op(&mut m)));
+            FUSE.store(usize::MAX, Relaxed);
+            assert!(caught.is_err());
+            m.invariant();
+            let (m2, _) = m.insert(Canary::new(3), Canary::new(13));
+            m2.invariant();
+            drop((m, m2));
+            assert_eq!(LIVE.load(Relaxed), 0);
+        }
+    }
 }
 
 /// Removals that take more than one level off a subtree at once. The trees
@@ -2380,5 +2632,63 @@ mod non_total_ord {
     fn non_total_ord_updates_and_union_do_not_panic() {
         exercise::<4>();
         exercise::<64>();
+    }
+
+    #[test]
+    fn non_total_ord_full_chunk_endpoint_errors_do_not_panic() {
+        #[derive(Clone, Copy, Debug)]
+        struct NanAs(f64, Ordering);
+        impl PartialEq for NanAs {
+            fn eq(&self, other: &Self) -> bool {
+                self.0.to_bits() == other.0.to_bits()
+            }
+        }
+        impl Eq for NanAs {}
+        impl PartialOrd for NanAs {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for NanAs {
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.0.partial_cmp(&other.0).unwrap_or(self.1)
+            }
+        }
+
+        // Full chunk [1.0, 2.0, 3.0, NaN]; inserting 5.0 hits binary_search Err(SIZE).
+        let mut m: Map<NanAs, i32, 4> = Map::new();
+        for x in [f64::NAN, 3.0, 2.0, 1.0] {
+            m = m.insert(NanAs(x, Ordering::Less), 0).0;
+        }
+        assert_eq!(m.len(), 4);
+        let m2 = m.insert(NanAs(5.0, Ordering::Less), 1).0;
+        assert_eq!(m2.len(), 5);
+        let mut mc = m.clone();
+        mc.insert_cow(NanAs(5.0, Ordering::Less), 1);
+        assert_eq!(mc.len(), 5);
+
+        // Full chunk [NaN, 1.0, 2.0, 3.0]; inserting 0.0 hits binary_search Err(0).
+        let mut m: Map<NanAs, i32, 4> = Map::new();
+        for x in [f64::NAN, 1.0, 2.0, 3.0] {
+            m = m.insert(NanAs(x, Ordering::Greater), 0).0;
+        }
+        assert_eq!(m.len(), 4);
+        let m2 = m.insert(NanAs(0.0, Ordering::Greater), 1).0;
+        assert_eq!(m2.len(), 5);
+        let mut mc = m.clone();
+        mc.insert_cow(NanAs(0.0, Ordering::Greater), 1);
+        assert_eq!(mc.len(), 5);
+    }
+
+    #[test]
+    fn non_total_ord_compact_overflow_does_not_panic() {
+        let mut m: Map<Bad, i64, 128> = Map::new();
+        for i in 0..600 {
+            m = m.insert(Bad(i), i).0;
+        }
+        assert!(m.len() > 0);
+        for i in 0..600 {
+            m = m.remove(&Bad(i)).0;
+        }
     }
 }

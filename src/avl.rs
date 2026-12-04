@@ -19,186 +19,15 @@ use core::{
 };
 
 #[cfg(feature = "pool")]
-use core::{
-    cell::Cell,
-    mem::{ManuallyDrop, MaybeUninit},
-    ptr,
-    sync::atomic::{AtomicUsize, Ordering as AOrdering},
-};
+use core::mem::{ManuallyDrop, MaybeUninit};
 #[cfg(feature = "pool")]
 use poolshark::{
     local::{insert_raw, take},
     location_id, Discriminant, IsoPoolable, Poolable,
 };
-#[cfg(feature = "pool")]
-use std::{
-    boxed::Box,
-    collections::BTreeMap,
-    sync::{Mutex, MutexGuard},
-};
 
 // until we get 128 bit machines with exabytes of memory
 const MAX_DEPTH: usize = 64;
-
-/// Bound on the RE-ENTRANT depth of node destruction. A map whose
-/// keys or values themselves contain maps drops re-entrantly — each
-/// nesting level's K/V drop calls back into [`Node::drop`] — so the
-/// Rust stack consumed is proportional to the VALUE nesting depth,
-/// not the (chunked, shallow) AVL height: ~100k nesting levels
-/// overflow a 2MiB thread stack in drop glue. Past this many
-/// re-entrant frames a node is moved to the global deferred queue
-/// instead, and the OUTERMOST drop frame destroys the queue
-/// iteratively, bounding stack use for arbitrary nesting. Requires
-/// std, so it is implemented for the `pool` configuration; the plain
-/// no_std configuration keeps the recursive drop.
-#[cfg(feature = "pool")]
-const MAX_DROP_DEPTH: usize = 256;
-
-#[cfg(feature = "pool")]
-std::thread_local! {
-    // const-init with no drop glue: std registers NO TLS destructor
-    // for this cell, so on native-TLS platforms it stays accessible
-    // even while other TLS destructors run during thread teardown —
-    // the guard keeps working for maps dropped by TLS destructors.
-    static DROP_DEPTH: Cell<usize> = const { Cell::new(0) };
-}
-
-/// A deferred node: its monomorphized destructor and the leaked box.
-/// Type-erased so one queue serves every `K, V, SIZE` instantiation.
-///
-/// Entries never actually move between threads — only the owning
-/// thread takes its tag's bucket (K and V may be non-'static, and the
-/// same-stack lifetime argument of [`drop_deferred_node`] only holds
-/// on the thread that pushed) — which is why the `Send` impl is sound.
-#[cfg(feature = "pool")]
-struct Deferred(unsafe fn(*mut ()), *mut ());
-
-#[cfg(feature = "pool")]
-unsafe impl Send for Deferred {}
-
-/// The deferred-drop queue, bucketed by owner tag (the address of the
-/// owning thread's DROP_DEPTH cell). Global rather than thread-local:
-/// pushes only happen past MAX_DROP_DEPTH re-entrant frames — a
-/// degenerate case, so the mutex is not on any hot path (the per-drop
-/// probe is the relaxed load of DROP_DEFERRED_LEN) — and a global
-/// queue keeps working during thread teardown, when a TLS queue's own
-/// destructor may already have run (dropping a deep map from another
-/// TLS destructor then recursed unbounded). Bucketing lets the drain
-/// take its ENTIRE bucket in one mutex op and destroy the entries
-/// outside the lock, in push order.
-#[cfg(feature = "pool")]
-static DROP_DEFERRED: Mutex<BTreeMap<usize, Vec<Deferred>>> = Mutex::new(BTreeMap::new());
-
-/// Cheap emptiness probe so an outermost drop with nothing deferred
-/// never touches the mutex. Relaxed suffices: only the pushing thread
-/// drains its own entries, and it sees its own increments in program
-/// order.
-#[cfg(feature = "pool")]
-static DROP_DEFERRED_LEN: AtomicUsize = AtomicUsize::new(0);
-
-#[cfg(feature = "pool")]
-fn deferred_lock() -> MutexGuard<'static, BTreeMap<usize, Vec<Deferred>>> {
-    // a poisoned queue is structurally intact and MUST still be
-    // drained — leaking it would strand erased lifetimes
-    match DROP_DEFERRED.lock() {
-        Ok(g) => g,
-        Err(e) => e.into_inner(),
-    }
-}
-
-/// Monomorphized destructor for a deferred node.
-///
-/// SAFETY: `p` must be a `Box<Node<K, V, SIZE>>` leaked by the defer
-/// path in [`Node::drop`] for exactly this `K, V, SIZE`. The lifetime
-/// erasure is sound because the owning thread's entries are fully
-/// drained before its outermost `Node::drop` frame returns — normally
-/// or by unwinding (the [`DepthGuard`]) — so every borrow a deferred
-/// node could hold is still live further down the same stack.
-#[cfg(feature = "pool")]
-unsafe fn drop_deferred_node<K: Ord + Clone, V: Clone, const SIZE: usize>(p: *mut ()) {
-    drop(Box::from_raw(p as *mut Node<K, V, SIZE>))
-}
-
-/// Restores DROP_DEPTH and, at the outermost frame, drains the
-/// deferred queue. An RAII guard rather than straight-line code in
-/// [`Node::drop`] so it also runs when a K/V destructor panics:
-/// unwinding out with the depth inflated would permanently disable
-/// the outermost drain on this thread, leaking the queued nodes — or
-/// worse, handing them to a LATER unrelated drop after their erased
-/// lifetimes may have ended.
-#[cfg(feature = "pool")]
-struct DepthGuard {
-    depth: usize,
-    tag: usize,
-}
-
-#[cfg(feature = "pool")]
-impl Drop for DepthGuard {
-    fn drop(&mut self) {
-        let _ = DROP_DEPTH.try_with(|d| d.set(self.depth));
-        if self.depth == 0 && DROP_DEFERRED_LEN.load(AOrdering::Relaxed) > 0 {
-            drain_deferred(self.tag)
-        }
-    }
-}
-
-/// Destroy every deferred node pushed by this thread. Runs only at
-/// the outermost drop frame — including while it is unwinding —
-/// because the queued pointers must not outlive it (see
-/// [`drop_deferred_node`]).
-///
-/// The depth is HELD AT 1 for the duration so a drained node's own
-/// drop (entering at depth 1) never sees 0 and never drains NESTED
-/// inside this loop: every deferred node is destroyed by this frame's
-/// loop and the stack stays flat. A nested drain grows the stack by a
-/// few frames per deferred entry — linear in the total nesting depth,
-/// which is exactly the overflow this machinery exists to prevent.
-///
-/// Each round takes the tag's ENTIRE bucket in one mutex op and
-/// destroys the entries outside the lock, in push order (a stable,
-/// deterministic drop order); destruction can re-enter and defer
-/// deeper nodes, opening a fresh bucket, so the loop runs until the
-/// bucket stays absent.
-///
-/// Each entry is destroyed under `catch_unwind` so a panicking K/V
-/// destructor can neither strand later entries in the queue (their
-/// erased lifetimes end when this frame's caller resumes) nor
-/// double-panic the process when several entries panic. The first
-/// panic resumes once the queue is empty; later ones are dropped, and
-/// if a panic is already unwinding through this frame the resume is
-/// suppressed entirely — resuming would double-panic and abort.
-#[cfg(feature = "pool")]
-fn drain_deferred(tag: usize) {
-    let _ = DROP_DEPTH.try_with(|d| d.set(1));
-    let mut panic = None;
-    loop {
-        // NOT `while let`: a match scrutinee's temporaries live through
-        // the body, so the guard would be held while entries are
-        // destroyed — and a drained entry's drop that defers a deeper
-        // node re-locks the queue → same-thread deadlock. The `let`
-        // ends the guard's life before the destroy loop.
-        let Some(batch) = deferred_lock().remove(&tag) else {
-            break;
-        };
-        DROP_DEFERRED_LEN.fetch_sub(batch.len(), AOrdering::Relaxed);
-        for Deferred(f, p) in batch {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                f(p)
-            }));
-            if let Err(e) = r {
-                if panic.is_none() {
-                    panic = Some(e)
-                }
-            }
-        }
-    }
-    let _ = DROP_DEPTH.try_with(|d| d.set(0));
-    if let Some(e) = panic {
-        if !std::thread::panicking() {
-            std::panic::resume_unwind(e)
-        }
-    }
-}
 
 fn pack_height_and_size(height: u8, size: usize) -> u64 {
     let size = size as u64;
@@ -258,11 +87,13 @@ pub(crate) struct NodeInner<K: Ord + Clone, V: Clone, const SIZE: usize> {
 }
 
 #[cfg(feature = "pool")]
+#[repr(transparent)]
 pub(crate) struct Node<K: Ord + Clone, V: Clone, const SIZE: usize>(
     ManuallyDrop<Arc<NodeInner<K, V, SIZE>>>,
 );
 
 #[cfg(not(feature = "pool"))]
+#[repr(transparent)]
 pub(crate) struct Node<K: Ord + Clone, V: Clone, const SIZE: usize>(
     Arc<NodeInner<K, V, SIZE>>,
 );
@@ -303,42 +134,6 @@ unsafe impl<K: Ord + Clone, V: Clone, const SIZE: usize> IsoPoolable
 #[cfg(feature = "pool")]
 impl<K: Ord + Clone, V: Clone, const SIZE: usize> Drop for Node<K, V, SIZE> {
     fn drop(&mut self) {
-        // Re-entrancy guard: see MAX_DROP_DEPTH. Past the limit, move
-        // this node to the deferred queue and return — the field is
-        // ManuallyDrop, so no glue runs and ownership transfers to the
-        // queue; the outermost frame below destroys it iteratively
-        // (via its DepthGuard, so the drain also runs when unwinding).
-        // DROP_DEPTH is const-init with no drop glue and normally
-        // survives thread teardown; only if it is inaccessible
-        // (platforms without native TLS) degrade to the plain
-        // recursive drop.
-        let cell = DROP_DEPTH
-            .try_with(|d| (d.get(), d as *const Cell<usize> as usize))
-            .ok();
-        let Some((depth, tag)) = cell else {
-            return self.really_drop();
-        };
-        if depth >= MAX_DROP_DEPTH {
-            let b = Box::new(unsafe { ptr::read(self) });
-            let raw = Box::into_raw(b) as *mut ();
-            deferred_lock().entry(tag).or_default().push(Deferred(
-                drop_deferred_node::<K, V, SIZE> as unsafe fn(*mut ()),
-                raw,
-            ));
-            DROP_DEFERRED_LEN.fetch_add(1, AOrdering::Relaxed);
-            return;
-        }
-        let _guard = DepthGuard { depth, tag };
-        let _ = DROP_DEPTH.try_with(|d| d.set(depth + 1));
-        self.really_drop()
-    }
-}
-
-#[cfg(feature = "pool")]
-impl<K: Ord + Clone, V: Clone, const SIZE: usize> Node<K, V, SIZE> {
-    /// The unguarded destructor body; only called from `drop`, under
-    /// the DepthGuard whenever the TLS is accessible.
-    fn really_drop(&mut self) {
         // an ordinary local: if `reset` unwinds, this drops what it did not reach
         let mut arc = unsafe { ManuallyDrop::take(&mut self.0) };
         if let Some(inner) = Arc::get_mut(&mut arc) {
@@ -443,9 +238,16 @@ where
             // Not live from here on, so a drop that panics below leaves nothing
             // to drop twice; what it leaves undropped is still in the node.
             self.height_and_size = 0;
-            unsafe { self.live.assume_init_drop() }
-            self.left = Tree::Empty;
-            self.right = Tree::Empty;
+            let mut drop_contents = || {
+                unsafe { self.live.assume_init_drop() }
+                self.left = Tree::Empty;
+                self.right = Tree::Empty;
+            };
+            if mem::needs_drop::<K>() || mem::needs_drop::<V>() {
+                stacker::maybe_grow(64 * 1024, 1024 * 1024, drop_contents)
+            } else {
+                drop_contents()
+            }
         }
     }
 
@@ -504,29 +306,30 @@ where
         (self.height_and_size >> 56) as u8
     }
 
-    #[cfg(feature = "pool")]
-    fn mutated(&mut self) {
-        let live = self.live_mut();
-        if let Some((min, max)) = live.elts.min_max_key() {
-            live.min_key = min;
-            live.max_key = max;
-        }
+    fn update_height_and_size(&mut self) {
         self.height_and_size = pack_height_and_size(
             1 + max(self.left.height(), self.right.height()),
             self.left.len() + self.right.len(),
         );
     }
 
+    #[cfg(feature = "pool")]
+    fn mutated(&mut self) {
+        self.update_height_and_size();
+        let live = self.live_mut();
+        if let Some((min, max)) = live.elts.min_max_key() {
+            live.min_key = min;
+            live.max_key = max;
+        }
+    }
+
     #[cfg(not(feature = "pool"))]
     fn mutated(&mut self) {
+        self.update_height_and_size();
         if let Some((min, max)) = self.elts().min_max_key() {
             self.min_key = min;
             self.max_key = max;
         }
-        self.height_and_size = pack_height_and_size(
-            1 + max(self.left.height(), self.right.height()),
-            self.left.len() + self.right.len(),
-        );
     }
 }
 
@@ -622,7 +425,7 @@ where
 
 impl<'a, Q, K, V, const SIZE: usize> Index<&'a Q> for Tree<K, V, SIZE>
 where
-    Q: Ord,
+    Q: ?Sized + Ord,
     K: Ord + Clone + Borrow<Q>,
     V: Clone,
 {
@@ -1377,8 +1180,10 @@ where
                         None => self,
                         Some(chunk) => {
                             let n = SIZE - len;
-                            let to_add =
-                                chunk.into_iter().map(|(k, v)| (k.clone(), v.clone()));
+                            let to_add = chunk
+                                .into_iter()
+                                .take(n)
+                                .map(|(k, v)| (k.clone(), v.clone()));
                             let overflow = chunk
                                 .into_iter()
                                 .skip(n)
@@ -1389,7 +1194,7 @@ where
                             if n >= chunk.len() {
                                 t
                             } else {
-                                t.insert_many(overflow)
+                                t.insert_chunk(overflow.collect())
                             }
                         }
                     }
@@ -1581,7 +1386,7 @@ where
                         if !Tree::in_bal(&tn.left, &tn.right) {
                             *self = Tree::bal(&tn.left, tn.elts().clone(), &tn.right)
                         } else {
-                            tn.mutated();
+                            tn.update_height_and_size();
                         }
                         prev
                     }
@@ -1590,7 +1395,7 @@ where
                         if !Tree::in_bal(&tn.left, &tn.right) {
                             *self = Tree::bal(&tn.left, tn.elts().clone(), &tn.right)
                         } else {
-                            tn.mutated();
+                            tn.update_height_and_size();
                         }
                         prev
                     }
@@ -1600,11 +1405,15 @@ where
                                 tn.mutated();
                                 previous
                             } else {
-                                *self = Tree::concat(&tn.left, &tn.right);
+                                let l = mem::replace(&mut tn.left, Tree::Empty);
+                                let r = mem::replace(&mut tn.right, Tree::Empty);
+                                *self = Tree::Empty;
+                                *self = Tree::concat(&l, &r);
                                 previous
                             }
                         }
                         Some((ovk, ovv)) => {
+                            tn.mutated();
                             let _ = tn.right.insert_cow(ovk, ovv);
                             if tn.elts().len() > 0 {
                                 if !Tree::in_bal(&tn.left, &tn.right) {
@@ -1612,12 +1421,14 @@ where
                                         Tree::bal(&tn.left, tn.elts().clone(), &tn.right);
                                     previous
                                 } else {
-                                    tn.mutated();
+                                    tn.update_height_and_size();
                                     previous
                                 }
                             } else {
-                                // this should be impossible
-                                *self = Tree::concat(&tn.left, &tn.right);
+                                let l = mem::replace(&mut tn.left, Tree::Empty);
+                                let r = mem::replace(&mut tn.right, Tree::Empty);
+                                *self = Tree::Empty;
+                                *self = Tree::concat(&l, &r);
                                 previous
                             }
                         }
@@ -1765,11 +1576,13 @@ where
                 match tn.elts().get(k) {
                     Loc::NotPresent(_) => None,
                     Loc::Here(i) => {
-                        let (_, p) = tn.elts_mut().remove_elt_at_mut(i);
-                        if tn.elts().len() == 0 {
-                            *self = Tree::concat(&tn.left, &tn.right);
+                        if tn.elts().len() == 1 {
+                            let next = Tree::concat(&tn.left, &tn.right);
+                            let (_, p) = tn.elts_mut().remove_elt_at_mut(i);
+                            *self = next;
                             Some(p)
                         } else {
+                            let (_, p) = tn.elts_mut().remove_elt_at_mut(i);
                             tn.mutated();
                             Some(p)
                         }
@@ -1779,7 +1592,7 @@ where
                         if !Tree::in_bal(&tn.left, &tn.right) {
                             *self = Tree::bal(&tn.left, tn.elts().clone(), &tn.right);
                         } else {
-                            tn.mutated()
+                            tn.update_height_and_size()
                         }
                         p
                     }
@@ -1788,7 +1601,7 @@ where
                         if !Tree::in_bal(&tn.left, &tn.right) {
                             *self = Tree::bal(&tn.left, tn.elts().clone(), &tn.right);
                         } else {
-                            tn.mutated()
+                            tn.update_height_and_size()
                         }
                         p
                     }

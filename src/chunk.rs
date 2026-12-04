@@ -84,6 +84,7 @@ pub(crate) enum MutUpdate<Q: Ord, K: Ord + Clone + Borrow<Q>, V: Clone, D> {
     },
 }
 
+#[repr(C)]
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ChunkInner<K, V, const SIZE: usize> {
     keys: ArrayVec<K, SIZE>,
@@ -106,6 +107,7 @@ impl<K, V, const SIZE: usize> ChunkInner<K, V, SIZE> {
 }
 
 #[cfg(feature = "pool")]
+#[repr(transparent)]
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Chunk<K: Ord + Clone, V: Clone, const SIZE: usize>(
     ManuallyDrop<Arc<ChunkInner<K, V, SIZE>>>,
@@ -154,6 +156,7 @@ impl<K: Ord + Clone, V: Clone, const SIZE: usize> Drop for Chunk<K, V, SIZE> {
 }
 
 #[cfg(not(feature = "pool"))]
+#[repr(transparent)]
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Chunk<K: Ord + Clone, V: Clone, const SIZE: usize>(
     Arc<ChunkInner<K, V, SIZE>>,
@@ -264,8 +267,6 @@ where
                 (Ordering::Greater, Ordering::Less) => {
                     match self.keys.binary_search_by_key(&k, |k| k.borrow()) {
                         Result::Ok(i) => Loc::Here(i),
-                        Result::Err(0) => Loc::InLeft,
-                        Result::Err(i) if i == len => Loc::InRight,
                         Result::Err(i) => Loc::NotPresent(i),
                     }
                 }
@@ -514,6 +515,11 @@ where
                     overflow: None,
                     previous: None,
                 },
+                Some((k, v)) if i == SIZE => Update::Updated {
+                    elts: self.clone(),
+                    overflow: Some((k, v)),
+                    previous: None,
+                },
                 Some((k, v)) => {
                     let mut elts = Chunk::empty();
                     let inner = Arc::get_mut(&mut elts.0).unwrap();
@@ -571,6 +577,10 @@ where
                 }
             },
             Loc::NotPresent(i) => match f(q, d, None) {
+                Some((k, v)) if i == SIZE => MutUpdate::Updated {
+                    overflow: Some((k, v)),
+                    previous: None,
+                },
                 Some((k, v)) => {
                     let inner = self.make_mut();
                     let overflow = if inner.keys.len() == SIZE {

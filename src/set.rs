@@ -64,9 +64,9 @@ pub type SetL<K> = Set<K, { DEFAULT_SIZE * 2 }>;
 #[derive(Clone)]
 pub struct WeakSetRef<K: Ord + Clone, const SIZE: usize>(WeakTree<K, (), SIZE>);
 
-pub type WeakSetRefS<K> = WeakSetRef<K, 32>;
-pub type WeakSetRefM<K> = WeakSetRef<K, 128>;
-pub type WeakSetRefL<K> = WeakSetRef<K, 512>;
+pub type WeakSetRefS<K> = WeakSetRef<K, { DEFAULT_SIZE / 2 }>;
+pub type WeakSetRefM<K> = WeakSetRef<K, DEFAULT_SIZE>;
+pub type WeakSetRefL<K> = WeakSetRef<K, { DEFAULT_SIZE * 2 }>;
 
 impl<K, const SIZE: usize> WeakSetRef<K, SIZE>
 where
@@ -412,7 +412,7 @@ where
 
     /// return a new set with k removed. Runs in log(N) time
     /// and log(N) space, where N is the size of the set
-    pub fn remove<Q: Sized + Ord>(&self, k: &Q) -> (Self, bool)
+    pub fn remove<Q: ?Sized + Ord>(&self, k: &Q) -> (Self, bool)
     where
         K: Borrow<Q>,
     {
@@ -422,7 +422,7 @@ where
 
     /// remove `k` from the set in place with copy on write semantics
     /// (see `insert_cow`). return true if `k` was in the set.
-    pub fn remove_cow<Q: Sized + Ord>(&mut self, k: &Q) -> bool
+    pub fn remove_cow<Q: ?Sized + Ord>(&mut self, k: &Q) -> bool
     where
         K: Borrow<Q>,
     {
@@ -499,10 +499,7 @@ where
     ///     assert!(s2.contains(&i));
     /// }
     /// ```
-    pub fn diff(&self, other: &Set<K, SIZE>) -> Self
-    where
-        K: Debug,
-    {
+    pub fn diff(&self, other: &Set<K, SIZE>) -> Self {
         Set(Tree::diff(&self.0, &other.0, &mut |_, (), ()| None))
     }
 

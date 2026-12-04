@@ -166,7 +166,7 @@ where
 
 impl<'a, Q, K, V, const SIZE: usize> Index<&'a Q> for Map<K, V, SIZE>
 where
-    Q: Ord,
+    Q: ?Sized + Ord,
     K: Ord + Clone + Borrow<Q>,
     V: Clone,
 {
@@ -178,7 +178,7 @@ where
 
 impl<'a, Q, K, V, const SIZE: usize> IndexMut<&'a Q> for Map<K, V, SIZE>
 where
-    Q: Ord,
+    Q: ?Sized + Ord,
     K: Ord + Clone + Borrow<Q>,
     V: Clone,
 {
@@ -623,8 +623,6 @@ where
     pub fn diff<F>(&self, other: &Map<K, V, SIZE>, mut f: F) -> Self
     where
         F: FnMut(&K, &V, &V) -> Option<V>,
-        K: Debug,
-        V: Debug,
     {
         Map(Tree::diff(&self.0, &other.0, &mut f))
     }
@@ -704,7 +702,7 @@ where
     /// the binding existed in the old map return it. Runs in
     /// log(N) time and log(N) space, where N is the size of
     /// the map.
-    pub fn remove<Q: Sized + Ord>(&self, k: &Q) -> (Self, Option<V>)
+    pub fn remove<Q: ?Sized + Ord>(&self, k: &Q) -> (Self, Option<V>)
     where
         K: Borrow<Q>,
     {
@@ -714,7 +712,7 @@ where
 
     /// remove in place using copy on write semantics if self is not a
     /// unique reference to the map. see `update_cow`.
-    pub fn remove_cow<Q: Sized + Ord>(&mut self, k: &Q) -> Option<V>
+    pub fn remove_cow<Q: ?Sized + Ord>(&mut self, k: &Q) -> Option<V>
     where
         K: Borrow<Q>,
     {
