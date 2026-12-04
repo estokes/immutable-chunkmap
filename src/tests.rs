@@ -2336,7 +2336,9 @@ mod non_total_ord {
 
     impl Ord for Bad {
         fn cmp(&self, other: &Self) -> Ordering {
-            match ((self.0.wrapping_mul(2654435761)
+            match ((self
+                .0
+                .wrapping_mul(2654435761)
                 .wrapping_add(other.0.wrapping_mul(40503))
                 .wrapping_add(self.0.wrapping_mul(other.0).wrapping_mul(977)))
                 / 13)
