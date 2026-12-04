@@ -1,3 +1,48 @@
+2.1.8
+
+* with `pool`, the deferred-drop queue could cause use-after-free in
+  safe Rust when a map borrowing shorter-lived data was dropped past
+  depth 256 (for example inside another value's `Drop` or a suspended
+  `async` future), and broke Rust's synchronous drop-order guarantees
+  (affecting `RefCell` guards, mutex guards, and field drop order).
+  Deeply nested drops under `pool` now grow the stack synchronously via
+  `stacker::maybe_grow` (also covering nodes held by `WeakMapRef` /
+  `WeakSetRef`), preserving exact lifetimes and drop order while
+  keeping the default and `serde` builds `no_std`
+
+* with `pool`, `ChunkInner` lacked `#[repr(C)]` despite implementing
+  `IsoPoolable`, so two `(K, V)` instantiations sharing a pool were not
+  guaranteed to lay out `keys` and `vals` in the same order.
+  `ChunkInner` is now `#[repr(C)]`, and `Chunk` and `Node` are
+  `#[repr(transparent)]`
+
+* `insert`, `insert_cow`, `update`, `update_cow`, `remove`,
+  `remove_cow` and `union` could panic on a non-total `Ord`: inserting
+  into a full chunk at index `SIZE` overflowed its `ArrayVec`, and
+  `Tree::compact` reinserted overflow elements through `insert_many`
+  (running `Vec::sort_by`). `Chunk::update` and `Chunk::update_mut` now
+  treat `i == SIZE` directly as overflow, and `Tree::compact` reinserts
+  its already-sorted overflow slice with `insert_chunk` and bounds
+  `to_add` with `.take(n)` to avoid cloning overflow elements twice
+
+* `WeakSetRefS`, `WeakSetRefM` and `WeakSetRefL` used stale hardcoded
+  sizes (`32`, `128`, `512`) instead of `DEFAULT_SIZE / 2`,
+  `DEFAULT_SIZE` and `DEFAULT_SIZE * 2`, so they did not match
+  `SetS::downgrade`, `SetM::downgrade` and `SetL::downgrade`. They now
+  match `Set{S,M,L}` and `WeakMapRef{S,M,L}`
+
+* `update_cow` and `remove_cow` could leave an empty-chunk node or
+  stale `height_and_size` behind if a `Clone` or `Ord` panic was caught
+  mid-operation. `remove_cow` now concatenates subtrees before emptying
+  a single-element chunk, `update_cow` clears the node before
+  concatenating, and unchanged ancestor nodes along COW paths update
+  `height_and_size` directly without cloning `min_key`/`max_key`
+
+* `Map::remove`, `Map::remove_cow`, `Set::remove`, `Set::remove_cow`,
+  `Index` and `IndexMut` now accept `Q: ?Sized + Ord` (so `&str` works
+  on `Map<String, V>` and `Set<String>`), and `Map::diff` and
+  `Set::diff` no longer require `Debug`
+
 2.1.7
 
 * `iter_mut_cow` and `range_mut_cow` broke Rust's aliasing rules when
