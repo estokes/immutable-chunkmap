@@ -22,6 +22,7 @@ default = []
 serde = ["dep:serde"]
 rayon = ["dep:rayon"]
 pool = ["dep:poolshark", "dep:stacker"]
+gc = ["dep:trashpit"]
 
 [dependencies]
 arrayvec = { version = "0.7", default-features = false }
@@ -31,6 +32,7 @@ serde = { version = "1", default-features = false, features = [
 rayon = { version = "1", optional = true }
 poolshark = { version = "0.2.12", path = "../poolshark", optional = true }
 stacker = { version = "0.1", optional = true }
+trashpit = { version = "0.1.0", path = "../trashpit", default-features = false, features = ["arrayvec"], optional = true }
 
 [dev-dependencies]
 rayon = "1"

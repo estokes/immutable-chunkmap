@@ -1,8 +1,10 @@
-use crate::chunk::{Chunk, Loc, MutUpdate, Update, UpdateChunk};
-use alloc::{
-    sync::{Arc, Weak},
-    vec::Vec,
+#[cfg(feature = "gc")]
+use crate::ptr::GcMode;
+use crate::{
+    chunk::{Chunk, Loc, MutUpdate, Update, UpdateChunk},
+    ptr::{PtrAlloc, PtrMode},
 };
+use alloc::vec::Vec;
 use arrayvec::ArrayVec;
 use core::{
     borrow::Borrow,
@@ -22,8 +24,8 @@ use core::{
 use core::mem::{ManuallyDrop, MaybeUninit};
 #[cfg(feature = "pool")]
 use poolshark::{
-    local::{insert_raw, take},
-    location_id, Discriminant, IsoPoolable, Poolable,
+    local::{insert_raw, try_take},
+    Discriminant, IsoPoolable, Poolable,
 };
 
 // until we get 128 bit machines with exabytes of memory
@@ -37,27 +39,41 @@ fn pack_height_and_size(height: u8, size: usize) -> u64 {
 
 /// What a node holds in a tree and not in the pool
 #[cfg(feature = "pool")]
-#[derive(Clone)]
 #[repr(C)]
-struct Live<K: Ord + Clone, V: Clone, const SIZE: usize> {
-    elts: Chunk<K, V, SIZE>,
+struct Live<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> {
+    elts: Chunk<K, V, P, SIZE>,
     min_key: K,
     max_key: K,
 }
 
 #[cfg(feature = "pool")]
-#[derive(Debug)]
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Clone
+    for Live<K, V, P, SIZE>
+{
+    fn clone(&self) -> Self {
+        Self {
+            elts: self.elts.clone(),
+            min_key: self.min_key.clone(),
+            max_key: self.max_key.clone(),
+        }
+    }
+}
+
+#[cfg(feature = "pool")]
 #[repr(C)]
-pub(crate) struct NodeInner<K: Ord + Clone, V: Clone, const SIZE: usize> {
+pub struct NodeInner<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize>
+{
     // initialized exactly when height_and_size > 0
-    live: MaybeUninit<Live<K, V, SIZE>>,
-    left: Tree<K, V, SIZE>,
-    right: Tree<K, V, SIZE>,
+    live: MaybeUninit<Live<K, V, P, SIZE>>,
+    left: Tree<K, V, P, SIZE>,
+    right: Tree<K, V, P, SIZE>,
     height_and_size: u64,
 }
 
 #[cfg(feature = "pool")]
-impl<K: Ord + Clone, V: Clone, const SIZE: usize> Clone for NodeInner<K, V, SIZE> {
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Clone
+    for NodeInner<K, V, P, SIZE>
+{
     fn clone(&self) -> Self {
         Self {
             live: MaybeUninit::new(self.live().clone()),
@@ -69,49 +85,130 @@ impl<K: Ord + Clone, V: Clone, const SIZE: usize> Clone for NodeInner<K, V, SIZE
 }
 
 #[cfg(feature = "pool")]
-impl<K: Ord + Clone, V: Clone, const SIZE: usize> Drop for NodeInner<K, V, SIZE> {
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Drop
+    for NodeInner<K, V, P, SIZE>
+{
     fn drop(&mut self) {
         unsafe { self.reset() }
     }
 }
 
 #[cfg(not(feature = "pool"))]
-#[derive(Clone, Debug)]
-pub(crate) struct NodeInner<K: Ord + Clone, V: Clone, const SIZE: usize> {
-    elts: Chunk<K, V, SIZE>,
+#[repr(C)]
+pub struct NodeInner<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize>
+{
+    elts: Chunk<K, V, P, SIZE>,
     min_key: K,
     max_key: K,
-    left: Tree<K, V, SIZE>,
-    right: Tree<K, V, SIZE>,
+    left: Tree<K, V, P, SIZE>,
+    right: Tree<K, V, P, SIZE>,
     height_and_size: u64,
+}
+
+#[cfg(not(feature = "pool"))]
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Clone
+    for NodeInner<K, V, P, SIZE>
+{
+    fn clone(&self) -> Self {
+        Self {
+            elts: self.elts.clone(),
+            min_key: self.min_key.clone(),
+            max_key: self.max_key.clone(),
+            left: self.left.clone(),
+            right: self.right.clone(),
+            height_and_size: self.height_and_size,
+        }
+    }
+}
+
+#[cfg(feature = "gc")]
+unsafe impl<K, V, const SIZE: usize> trashpit::Trace for NodeInner<K, V, GcMode, SIZE>
+where
+    K: Ord + Clone + trashpit::Trace + 'static,
+    V: Clone + trashpit::Trace + 'static,
+{
+    const MAY_CYCLE: bool = K::MAY_CYCLE || V::MAY_CYCLE;
+
+    #[inline]
+    fn is_acyclic(&self) -> bool {
+        if !Self::MAY_CYCLE {
+            return true;
+        }
+        #[cfg(feature = "pool")]
+        if self.height_and_size == 0 {
+            return true;
+        }
+        self.elts().is_acyclic()
+            && self.min_key().is_acyclic()
+            && self.max_key().is_acyclic()
+            && self.left.is_acyclic()
+            && self.right.is_acyclic()
+    }
+
+    #[inline]
+    fn trace(&self, visitor: &mut trashpit::Visitor<'_>) -> trashpit::TraceResult {
+        if !Self::MAY_CYCLE {
+            return Ok(());
+        }
+        #[cfg(feature = "pool")]
+        if self.height_and_size == 0 {
+            return Ok(());
+        }
+        self.elts().trace(visitor)?;
+        self.min_key().trace(visitor)?;
+        self.max_key().trace(visitor)?;
+        self.left.trace(visitor)?;
+        self.right.trace(visitor)
+    }
 }
 
 #[cfg(feature = "pool")]
 #[repr(transparent)]
-pub(crate) struct Node<K: Ord + Clone, V: Clone, const SIZE: usize>(
-    ManuallyDrop<Arc<NodeInner<K, V, SIZE>>>,
-);
+pub(crate) struct Node<
+    K: Ord + Clone,
+    V: Clone,
+    P: PtrMode<K, V, SIZE>,
+    const SIZE: usize,
+>(ManuallyDrop<P::NodePtr>);
 
 #[cfg(not(feature = "pool"))]
 #[repr(transparent)]
-pub(crate) struct Node<K: Ord + Clone, V: Clone, const SIZE: usize>(
-    Arc<NodeInner<K, V, SIZE>>,
-);
+pub(crate) struct Node<
+    K: Ord + Clone,
+    V: Clone,
+    P: PtrMode<K, V, SIZE>,
+    const SIZE: usize,
+>(P::NodePtr);
+
+#[cfg(feature = "gc")]
+unsafe impl<K, V, const SIZE: usize> trashpit::Trace for Node<K, V, GcMode, SIZE>
+where
+    K: Ord + Clone + trashpit::Trace + 'static,
+    V: Clone + trashpit::Trace + 'static,
+{
+    const MAY_CYCLE: bool = K::MAY_CYCLE || V::MAY_CYCLE;
+
+    #[inline]
+    fn is_acyclic(&self) -> bool {
+        self.0.is_acyclic()
+    }
+
+    #[inline]
+    fn trace(&self, visitor: &mut trashpit::Visitor<'_>) -> trashpit::TraceResult {
+        self.0.trace(visitor)
+    }
+}
 
 #[cfg(feature = "pool")]
-impl<K: Ord + Clone, V: Clone, const SIZE: usize> Poolable for Node<K, V, SIZE> {
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Poolable
+    for Node<K, V, P, SIZE>
+{
     fn capacity(&self) -> usize {
         1
     }
 
     fn empty() -> Self {
-        let n = NodeInner {
-            live: MaybeUninit::zeroed(),
-            left: Tree::Empty,
-            right: Tree::Empty,
-            height_and_size: 0,
-        };
-        Node(ManuallyDrop::new(Arc::new(n)))
+        unreachable!()
     }
 
     fn really_dropped(&mut self) -> bool {
@@ -124,21 +221,23 @@ impl<K: Ord + Clone, V: Clone, const SIZE: usize> Poolable for Node<K, V, SIZE> 
 }
 
 #[cfg(feature = "pool")]
-unsafe impl<K: Ord + Clone, V: Clone, const SIZE: usize> IsoPoolable
-    for Node<K, V, SIZE>
+unsafe impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize>
+    IsoPoolable for Node<K, V, P, SIZE>
 {
     const DISCRIMINANT: Option<Discriminant> =
-        Discriminant::new_p2_size::<K, V, SIZE>(location_id!());
+        Discriminant::new_p2_size::<K, V, SIZE>(P::NODE_POOL_LOC);
 }
 
 #[cfg(feature = "pool")]
-impl<K: Ord + Clone, V: Clone, const SIZE: usize> Drop for Node<K, V, SIZE> {
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Drop
+    for Node<K, V, P, SIZE>
+{
     fn drop(&mut self) {
         // an ordinary local: if `reset` unwinds, this drops what it did not reach
-        let mut arc = unsafe { ManuallyDrop::take(&mut self.0) };
-        if let Some(inner) = Arc::get_mut(&mut arc) {
+        let mut ptr = unsafe { ManuallyDrop::take(&mut self.0) };
+        if let Some(inner) = P::node_get_mut(&mut ptr) {
             unsafe { inner.reset() }
-            if let Some(mut n) = unsafe { insert_raw(Self(ManuallyDrop::new(arc))) } {
+            if let Some(mut n) = unsafe { insert_raw(Self(ManuallyDrop::new(ptr))) } {
                 unsafe { ManuallyDrop::drop(&mut n.0) };
                 mem::forget(n); // don't call ourselves recursively
             }
@@ -147,90 +246,152 @@ impl<K: Ord + Clone, V: Clone, const SIZE: usize> Drop for Node<K, V, SIZE> {
 }
 
 #[cfg(feature = "pool")]
-impl<K: Ord + Clone, V: Clone, const SIZE: usize> Clone for Node<K, V, SIZE> {
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Clone
+    for Node<K, V, P, SIZE>
+{
     fn clone(&self) -> Self {
-        Self(ManuallyDrop::new(Arc::clone(&*self.0)))
+        Self(ManuallyDrop::new((*self.0).clone()))
     }
 }
 
 #[cfg(not(feature = "pool"))]
-impl<K: Ord + Clone, V: Clone, const SIZE: usize> Clone for Node<K, V, SIZE> {
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Clone
+    for Node<K, V, P, SIZE>
+{
     fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
+        Self(self.0.clone())
     }
 }
 
-impl<K: Ord + Clone, V: Clone, const SIZE: usize> Deref for Node<K, V, SIZE> {
-    type Target = NodeInner<K, V, SIZE>;
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Deref
+    for Node<K, V, P, SIZE>
+{
+    type Target = NodeInner<K, V, P, SIZE>;
 
     fn deref(&self) -> &Self::Target {
         &*self.0
     }
 }
 
-impl<K: Ord + Clone, V: Clone, const SIZE: usize> Node<K, V, SIZE> {
-    fn downgrade(&self) -> WeakNode<K, V, SIZE> {
-        WeakNode(Arc::downgrade(&self.0))
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize>
+    Node<K, V, P, SIZE>
+{
+    fn downgrade(&self) -> WeakNode<K, V, P, SIZE> {
+        WeakNode(P::node_downgrade(&self.0))
     }
 
     #[cfg(feature = "pool")]
-    fn make_mut<'a>(&'a mut self) -> &'a mut NodeInner<K, V, SIZE> {
-        match Arc::get_mut(&mut *self.0).map(|n| n as *mut _) {
+    fn ptr(&self) -> &P::NodePtr {
+        &self.0
+    }
+
+    #[cfg(not(feature = "pool"))]
+    fn ptr(&self) -> &P::NodePtr {
+        &self.0
+    }
+
+    #[inline]
+    fn refresh_acyclic(&mut self) {
+        P::node_refresh_acyclic(&mut self.0);
+    }
+}
+
+impl<K: Ord + Clone, V: Clone, P: PtrAlloc<K, V, SIZE>, const SIZE: usize>
+    Node<K, V, P, SIZE>
+{
+    #[cfg(feature = "pool")]
+    fn take_empty() -> Self {
+        try_take::<Self>().unwrap_or_else(|| {
+            let n = NodeInner {
+                live: MaybeUninit::zeroed(),
+                left: Tree::Empty,
+                right: Tree::Empty,
+                height_and_size: 0,
+            };
+            Node(ManuallyDrop::new(P::new_node(n)))
+        })
+    }
+
+    #[cfg(feature = "pool")]
+    fn make_mut<'a>(&'a mut self) -> &'a mut NodeInner<K, V, P, SIZE> {
+        match P::node_get_mut(&mut *self.0).map(|n| n as *mut _) {
             Some(t) => unsafe { &mut *t },
             None => {
-                let mut n = take::<Node<K, V, SIZE>>();
-                *Arc::get_mut(&mut *n.0).unwrap() = (**self.0).clone();
+                let mut n = Self::take_empty();
+                *P::node_get_mut(&mut *n.0).unwrap() = (**self.0).clone();
                 *self = n;
-                Arc::get_mut(&mut *self.0).unwrap()
+                P::node_get_mut(&mut *self.0).unwrap()
             }
         }
     }
 
     #[cfg(not(feature = "pool"))]
-    fn make_mut(&mut self) -> &mut NodeInner<K, V, SIZE> {
-        Arc::make_mut(&mut self.0)
+    fn make_mut(&mut self) -> &mut NodeInner<K, V, P, SIZE> {
+        P::node_make_mut(&mut self.0)
     }
 
-    // The pointer is the `Arc`'s own, not one made from the reference `make_mut`
-    // returns, so a later `make_mut` of this node leaves it valid.
-    fn make_mut_ptr(&mut self) -> NodeMut<K, V, SIZE> {
+    // The pointer is the smart pointer's own, not one made from the reference
+    // `make_mut` returns, so a later `make_mut` of this node leaves it valid.
+    fn make_mut_ptr(&mut self) -> NodeMut<K, V, P, SIZE> {
         self.make_mut();
-        NodeMut(unsafe { NonNull::new_unchecked(Arc::as_ptr(self.arc()) as *mut _) })
-    }
-
-    #[cfg(feature = "pool")]
-    fn arc(&self) -> &Arc<NodeInner<K, V, SIZE>> {
-        &self.0
-    }
-
-    #[cfg(not(feature = "pool"))]
-    fn arc(&self) -> &Arc<NodeInner<K, V, SIZE>> {
-        &self.0
+        NodeMut(unsafe { NonNull::new_unchecked(P::node_as_ptr(self.ptr()) as *mut _) })
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct WeakNode<K: Ord + Clone, V: Clone, const SIZE: usize>(
-    Weak<NodeInner<K, V, SIZE>>,
-);
+pub(crate) struct WeakNode<
+    K: Ord + Clone,
+    V: Clone,
+    P: PtrMode<K, V, SIZE>,
+    const SIZE: usize,
+>(P::WeakNodePtr);
 
-impl<K: Ord + Clone, V: Clone, const SIZE: usize> WeakNode<K, V, SIZE> {
-    fn upgrade(&self) -> Option<Node<K, V, SIZE>> {
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Clone
+    for WeakNode<K, V, P, SIZE>
+{
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+#[cfg(feature = "gc")]
+unsafe impl<K, V, const SIZE: usize> trashpit::Trace for WeakNode<K, V, GcMode, SIZE>
+where
+    K: Ord + Clone + trashpit::Trace + 'static,
+    V: Clone + trashpit::Trace + 'static,
+{
+    const MAY_CYCLE: bool = false;
+
+    #[inline(always)]
+    fn is_acyclic(&self) -> bool {
+        true
+    }
+
+    #[inline(always)]
+    fn trace(&self, _visitor: &mut trashpit::Visitor<'_>) -> trashpit::TraceResult {
+        Ok(())
+    }
+}
+
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize>
+    WeakNode<K, V, P, SIZE>
+{
+    fn upgrade(&self) -> Option<Node<K, V, P, SIZE>> {
         #[cfg(feature = "pool")]
         {
-            Weak::upgrade(&self.0).map(|n| Node(ManuallyDrop::new(n)))
+            P::node_upgrade(&self.0).map(|n| Node(ManuallyDrop::new(n)))
         }
         #[cfg(not(feature = "pool"))]
         {
-            Weak::upgrade(&self.0).map(Node)
+            P::node_upgrade(&self.0).map(Node)
         }
     }
 }
 
-impl<K, V, const SIZE: usize> NodeInner<K, V, SIZE>
+impl<K, V, P, const SIZE: usize> NodeInner<K, V, P, SIZE>
 where
     K: Ord + Clone,
     V: Clone,
+    P: PtrMode<K, V, SIZE>,
 {
     #[cfg(feature = "pool")]
     unsafe fn reset(&mut self) {
@@ -253,32 +414,32 @@ where
 
     // a node that is not in the pool is live
     #[cfg(feature = "pool")]
-    fn live(&self) -> &Live<K, V, SIZE> {
+    fn live(&self) -> &Live<K, V, P, SIZE> {
         unsafe { self.live.assume_init_ref() }
     }
 
     #[cfg(feature = "pool")]
-    fn live_mut(&mut self) -> &mut Live<K, V, SIZE> {
+    fn live_mut(&mut self) -> &mut Live<K, V, P, SIZE> {
         unsafe { self.live.assume_init_mut() }
     }
 
     #[cfg(feature = "pool")]
-    fn elts(&self) -> &Chunk<K, V, SIZE> {
+    fn elts(&self) -> &Chunk<K, V, P, SIZE> {
         &self.live().elts
     }
 
     #[cfg(not(feature = "pool"))]
-    fn elts(&self) -> &Chunk<K, V, SIZE> {
+    fn elts(&self) -> &Chunk<K, V, P, SIZE> {
         &self.elts
     }
 
     #[cfg(feature = "pool")]
-    fn elts_mut(&mut self) -> &mut Chunk<K, V, SIZE> {
+    fn elts_mut(&mut self) -> &mut Chunk<K, V, P, SIZE> {
         &mut self.live_mut().elts
     }
 
     #[cfg(not(feature = "pool"))]
-    fn elts_mut(&mut self) -> &mut Chunk<K, V, SIZE> {
+    fn elts_mut(&mut self) -> &mut Chunk<K, V, P, SIZE> {
         &mut self.elts
     }
 
@@ -334,13 +495,39 @@ where
 }
 
 #[derive(Clone)]
-pub(crate) enum WeakTree<K: Ord + Clone, V: Clone, const SIZE: usize> {
+pub(crate) enum WeakTree<
+    K: Ord + Clone,
+    V: Clone,
+    P: PtrMode<K, V, SIZE>,
+    const SIZE: usize,
+> {
     Empty,
-    Node(WeakNode<K, V, SIZE>),
+    Node(WeakNode<K, V, P, SIZE>),
 }
 
-impl<K: Ord + Clone, V: Clone, const SIZE: usize> WeakTree<K, V, SIZE> {
-    pub(crate) fn upgrade(&self) -> Option<Tree<K, V, SIZE>> {
+#[cfg(feature = "gc")]
+unsafe impl<K, V, const SIZE: usize> trashpit::Trace for WeakTree<K, V, GcMode, SIZE>
+where
+    K: Ord + Clone + trashpit::Trace + 'static,
+    V: Clone + trashpit::Trace + 'static,
+{
+    const MAY_CYCLE: bool = false;
+
+    #[inline(always)]
+    fn is_acyclic(&self) -> bool {
+        true
+    }
+
+    #[inline(always)]
+    fn trace(&self, _visitor: &mut trashpit::Visitor<'_>) -> trashpit::TraceResult {
+        Ok(())
+    }
+}
+
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize>
+    WeakTree<K, V, P, SIZE>
+{
+    pub(crate) fn upgrade(&self) -> Option<Tree<K, V, P, SIZE>> {
         match self {
             WeakTree::Empty => Some(Tree::Empty),
             WeakTree::Node(n) => n.upgrade().map(Tree::Node),
@@ -349,15 +536,42 @@ impl<K: Ord + Clone, V: Clone, const SIZE: usize> WeakTree<K, V, SIZE> {
 }
 
 #[derive(Clone)]
-pub(crate) enum Tree<K: Ord + Clone, V: Clone, const SIZE: usize> {
+pub(crate) enum Tree<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize>
+{
     Empty,
-    Node(Node<K, V, SIZE>),
+    Node(Node<K, V, P, SIZE>),
 }
 
-impl<K, V, const SIZE: usize> Hash for Tree<K, V, SIZE>
+#[cfg(feature = "gc")]
+unsafe impl<K, V, const SIZE: usize> trashpit::Trace for Tree<K, V, GcMode, SIZE>
+where
+    K: Ord + Clone + trashpit::Trace + 'static,
+    V: Clone + trashpit::Trace + 'static,
+{
+    const MAY_CYCLE: bool = K::MAY_CYCLE || V::MAY_CYCLE;
+
+    #[inline]
+    fn is_acyclic(&self) -> bool {
+        match self {
+            Tree::Empty => true,
+            Tree::Node(n) => n.is_acyclic(),
+        }
+    }
+
+    #[inline]
+    fn trace(&self, visitor: &mut trashpit::Visitor<'_>) -> trashpit::TraceResult {
+        match self {
+            Tree::Empty => Ok(()),
+            Tree::Node(n) => n.trace(visitor),
+        }
+    }
+}
+
+impl<K, V, P, const SIZE: usize> Hash for Tree<K, V, P, SIZE>
 where
     K: Hash + Ord + Clone,
     V: Hash + Clone,
+    P: PtrMode<K, V, SIZE>,
 {
     fn hash<H: Hasher>(&self, state: &mut H) {
         for elt in self {
@@ -366,68 +580,75 @@ where
     }
 }
 
-impl<K, V, const SIZE: usize> Default for Tree<K, V, SIZE>
+impl<K, V, P, const SIZE: usize> Default for Tree<K, V, P, SIZE>
 where
     K: Ord + Clone,
     V: Clone,
+    P: PtrMode<K, V, SIZE>,
 {
-    fn default() -> Tree<K, V, SIZE> {
+    fn default() -> Tree<K, V, P, SIZE> {
         Tree::Empty
     }
 }
 
-impl<K, V, const SIZE: usize> PartialEq for Tree<K, V, SIZE>
+impl<K, V, P, const SIZE: usize> PartialEq for Tree<K, V, P, SIZE>
 where
     K: PartialEq + Ord + Clone,
     V: PartialEq + Clone,
+    P: PtrMode<K, V, SIZE>,
 {
-    fn eq(&self, other: &Tree<K, V, SIZE>) -> bool {
+    fn eq(&self, other: &Tree<K, V, P, SIZE>) -> bool {
         self.len() == other.len() && self.into_iter().zip(other).all(|(e0, e1)| e0 == e1)
     }
 }
 
-impl<K, V, const SIZE: usize> Eq for Tree<K, V, SIZE>
+impl<K, V, P, const SIZE: usize> Eq for Tree<K, V, P, SIZE>
 where
     K: Eq + Ord + Clone,
     V: Eq + Clone,
+    P: PtrMode<K, V, SIZE>,
 {
 }
 
-impl<K, V, const SIZE: usize> PartialOrd for Tree<K, V, SIZE>
+impl<K, V, P, const SIZE: usize> PartialOrd for Tree<K, V, P, SIZE>
 where
     K: Ord + Clone,
     V: PartialOrd + Clone,
+    P: PtrMode<K, V, SIZE>,
 {
-    fn partial_cmp(&self, other: &Tree<K, V, SIZE>) -> Option<Ordering> {
+    fn partial_cmp(&self, other: &Tree<K, V, P, SIZE>) -> Option<Ordering> {
         self.into_iter().partial_cmp(other.into_iter())
     }
 }
 
-impl<K, V, const SIZE: usize> Ord for Tree<K, V, SIZE>
+impl<K, V, P, const SIZE: usize> Ord for Tree<K, V, P, SIZE>
 where
     K: Ord + Clone,
     V: Ord + Clone,
+    P: PtrMode<K, V, SIZE>,
 {
-    fn cmp(&self, other: &Tree<K, V, SIZE>) -> Ordering {
+    fn cmp(&self, other: &Tree<K, V, P, SIZE>) -> Ordering {
         self.into_iter().cmp(other.into_iter())
     }
 }
 
-impl<K, V, const SIZE: usize> Debug for Tree<K, V, SIZE>
+impl<K, V, P, const SIZE: usize> Debug for Tree<K, V, P, SIZE>
 where
     K: Debug + Ord + Clone,
     V: Debug + Clone,
+    P: PtrMode<K, V, SIZE>,
 {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         f.debug_map().entries(self.into_iter()).finish()
     }
 }
 
-impl<'a, Q, K, V, const SIZE: usize> Index<&'a Q> for Tree<K, V, SIZE>
+impl<'a, Q, K, V, P, const SIZE: usize> Index<&'a Q> for Tree<K, V, P, SIZE>
 where
     Q: ?Sized + Ord,
     K: Ord + Clone + Borrow<Q>,
     V: Clone,
+    P: PtrMode<K, V, SIZE>,
 {
     type Output = V;
     fn index(&self, k: &Q) -> &V {
@@ -492,7 +713,9 @@ trait Held<'a>: Copy {
     fn open(self, elts: Range<usize>) -> Self::Elts;
 }
 
-impl<'a, K: Ord + Clone, V: Clone, const SIZE: usize> Held<'a> for &'a Node<K, V, SIZE> {
+impl<'a, K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Held<'a>
+    for &'a Node<K, V, P, SIZE>
+{
     type Key = K;
     type Elts = ChunkIter<'a, K, V>;
 
@@ -526,27 +749,33 @@ impl<'a, K: Ord + Clone, V: Clone, const SIZE: usize> Held<'a> for &'a Node<K, V
 
 // A node that only the `IterMut` walking it can reach. The two ends of the walk hold
 // the same nodes, and the caller holds `&mut V`s into every node an end has opened, so
-// - the pointer is the node's `Arc`'s own (`Node::make_mut_ptr`), and a reference
+// - the pointer is the node's own (`Node::make_mut_ptr`), and a reference
 //   made from it is gone before either end makes another
 // - `open` is called once for a node, and `keys` only before it
 // It has no lifetime of its own: an `IterMut` keeps these in an `ArrayVec`, which has
 // a destructor, and one would hold the map borrowed until the `IterMut` was dropped.
-struct NodeMut<K: Ord + Clone, V: Clone, const SIZE: usize>(
-    NonNull<NodeInner<K, V, SIZE>>,
+struct NodeMut<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize>(
+    NonNull<NodeInner<K, V, P, SIZE>>,
 );
 
-impl<K: Ord + Clone, V: Clone, const SIZE: usize> Clone for NodeMut<K, V, SIZE> {
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Clone
+    for NodeMut<K, V, P, SIZE>
+{
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<K: Ord + Clone, V: Clone, const SIZE: usize> Copy for NodeMut<K, V, SIZE> {}
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Copy
+    for NodeMut<K, V, P, SIZE>
+{
+}
 
-impl<'a, K, V, const SIZE: usize> Held<'a> for NodeMut<K, V, SIZE>
+impl<'a, K, V, P, const SIZE: usize> Held<'a> for NodeMut<K, V, P, SIZE>
 where
     K: 'a + Ord + Clone,
     V: 'a + Clone,
+    P: PtrAlloc<K, V, SIZE>,
 {
     type Key = K;
     type Elts = ChunkIterMut<'a, K, V>;
@@ -760,21 +989,23 @@ where
     }
 }
 
-pub struct Iter<'a, R, Q, K, V, const SIZE: usize>(
-    Walk<&'a Node<K, V, SIZE>, ChunkIter<'a, K, V>, R, Q>,
+pub struct Iter<'a, R, Q, K, V, P, const SIZE: usize>(
+    Walk<&'a Node<K, V, P, SIZE>, ChunkIter<'a, K, V>, R, Q>,
 )
 where
     Q: Ord + ?Sized,
     R: RangeBounds<Q> + 'a,
     K: 'a + Borrow<Q> + Ord + Clone,
-    V: 'a + Clone;
+    V: 'a + Clone,
+    P: PtrMode<K, V, SIZE>;
 
-impl<'a, R, Q, K, V, const SIZE: usize> Iterator for Iter<'a, R, Q, K, V, SIZE>
+impl<'a, R, Q, K, V, P, const SIZE: usize> Iterator for Iter<'a, R, Q, K, V, P, SIZE>
 where
     Q: Ord + ?Sized,
     R: RangeBounds<Q> + 'a,
     K: 'a + Borrow<Q> + Ord + Clone,
     V: 'a + Clone,
+    P: PtrMode<K, V, SIZE>,
 {
     type Item = (&'a K, &'a V);
     fn next(&mut self) -> Option<Self::Item> {
@@ -782,34 +1013,38 @@ where
     }
 }
 
-impl<'a, R, Q, K, V, const SIZE: usize> DoubleEndedIterator for Iter<'a, R, Q, K, V, SIZE>
+impl<'a, R, Q, K, V, P, const SIZE: usize> DoubleEndedIterator
+    for Iter<'a, R, Q, K, V, P, SIZE>
 where
     Q: Ord + ?Sized,
     R: RangeBounds<Q> + 'a,
     K: 'a + Borrow<Q> + Ord + Clone,
     V: 'a + Clone,
+    P: PtrMode<K, V, SIZE>,
 {
     fn next_back(&mut self) -> Option<Self::Item> {
         self.0.step(Side::Right)
     }
 }
 
-pub struct IterMut<'a, R, Q, K, V, const SIZE: usize>(
-    Walk<NodeMut<K, V, SIZE>, ChunkIterMut<'a, K, V>, R, Q>,
-    PhantomData<&'a mut Tree<K, V, SIZE>>,
+pub struct IterMut<'a, R, Q, K, V, P, const SIZE: usize>(
+    Walk<NodeMut<K, V, P, SIZE>, ChunkIterMut<'a, K, V>, R, Q>,
+    PhantomData<&'a mut Tree<K, V, P, SIZE>>,
 )
 where
     Q: Ord + ?Sized,
     R: RangeBounds<Q> + 'a,
     K: 'a + Borrow<Q> + Ord + Clone,
-    V: 'a + Clone;
+    V: 'a + Clone,
+    P: PtrMode<K, V, SIZE>;
 
-impl<'a, R, Q, K, V, const SIZE: usize> Iterator for IterMut<'a, R, Q, K, V, SIZE>
+impl<'a, R, Q, K, V, P, const SIZE: usize> Iterator for IterMut<'a, R, Q, K, V, P, SIZE>
 where
     Q: Ord + ?Sized,
     R: RangeBounds<Q> + 'a,
     K: 'a + Borrow<Q> + Ord + Clone,
     V: 'a + Clone,
+    P: PtrAlloc<K, V, SIZE>,
 {
     type Item = (&'a K, &'a mut V);
     fn next(&mut self) -> Option<Self::Item> {
@@ -817,41 +1052,44 @@ where
     }
 }
 
-impl<'a, R, Q, K, V, const SIZE: usize> DoubleEndedIterator
-    for IterMut<'a, R, Q, K, V, SIZE>
+impl<'a, R, Q, K, V, P, const SIZE: usize> DoubleEndedIterator
+    for IterMut<'a, R, Q, K, V, P, SIZE>
 where
     Q: Ord + ?Sized,
     R: RangeBounds<Q> + 'a,
     K: 'a + Borrow<Q> + Ord + Clone,
     V: 'a + Clone,
+    P: PtrAlloc<K, V, SIZE>,
 {
     fn next_back(&mut self) -> Option<Self::Item> {
         self.0.step(Side::Right)
     }
 }
 
-impl<'a, K, V, const SIZE: usize> IntoIterator for &'a Tree<K, V, SIZE>
+impl<'a, K, V, P, const SIZE: usize> IntoIterator for &'a Tree<K, V, P, SIZE>
 where
     K: 'a + Ord + Clone,
     V: 'a + Clone,
+    P: PtrMode<K, V, SIZE>,
 {
     type Item = (&'a K, &'a V);
-    type IntoIter = Iter<'a, RangeFull, K, K, V, SIZE>;
+    type IntoIter = Iter<'a, RangeFull, K, K, V, P, SIZE>;
     fn into_iter(self) -> Self::IntoIter {
         self.range(..)
     }
 }
 
-impl<K, V, const SIZE: usize> Tree<K, V, SIZE>
+impl<K, V, P, const SIZE: usize> Tree<K, V, P, SIZE>
 where
     K: Ord + Clone,
     V: Clone,
+    P: PtrMode<K, V, SIZE>,
 {
     pub(crate) fn new() -> Self {
         Tree::Empty
     }
 
-    pub(crate) fn downgrade(&self) -> WeakTree<K, V, SIZE> {
+    pub(crate) fn downgrade(&self) -> WeakTree<K, V, P, SIZE> {
         match self {
             Tree::Empty => WeakTree::Empty,
             Tree::Node(n) => WeakTree::Node(n.downgrade()),
@@ -861,18 +1099,18 @@ where
     pub(crate) fn strong_count(&self) -> usize {
         match self {
             Tree::Empty => 0,
-            Tree::Node(n) => Arc::strong_count(&n.0),
+            Tree::Node(n) => P::node_strong_count(n.ptr()),
         }
     }
 
     pub(crate) fn weak_count(&self) -> usize {
         match self {
             Tree::Empty => 0,
-            Tree::Node(n) => Arc::weak_count(&n.0),
+            Tree::Node(n) => P::node_weak_count(n.ptr()),
         }
     }
 
-    pub(crate) fn range<'a, Q, R>(&'a self, r: R) -> Iter<'a, R, Q, K, V, SIZE>
+    pub(crate) fn range<'a, Q, R>(&'a self, r: R) -> Iter<'a, R, Q, K, V, P, SIZE>
     where
         Q: Ord + ?Sized + 'a,
         K: Borrow<Q>,
@@ -885,10 +1123,110 @@ where
         Iter(Walk::new(root, r))
     }
 
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Tree::Empty => 0,
+            Tree::Node(n) => {
+                // on a 64 bit platform usize == u64, and on a 32 bit
+                // platform there can't be enough elements to overflow
+                // a u32
+                let size_of_children = (n.height_and_size & 0x00ffffff_ffffffff) as usize;
+                n.elts().len() + size_of_children
+            }
+        }
+    }
+
+    fn height(&self) -> u8 {
+        match self {
+            Tree::Empty => 0,
+            Tree::Node(ref n) => n.height(),
+        }
+    }
+
+    // this is structured as a loop so that the optimizer can inline
+    // the closure argument. Sadly it doesn't do that if get_gen is a
+    // recursive function, and the difference is >10%. True as of
+    // 2018-07-19
+    fn get_gen<'a, Q, F, R>(&'a self, k: &Q, f: F) -> Option<R>
+    where
+        Q: ?Sized + Ord,
+        K: Borrow<Q>,
+        F: FnOnce(&'a Chunk<K, V, P, SIZE>, usize) -> R,
+        R: 'a,
+    {
+        match self {
+            Tree::Empty => None,
+            Tree::Node(n) => {
+                let mut tn = n;
+                loop {
+                    match (k.cmp(tn.min_key().borrow()), k.cmp(tn.max_key().borrow())) {
+                        (Ordering::Less, _) => match tn.left {
+                            Tree::Empty => break None,
+                            Tree::Node(ref n) => tn = n,
+                        },
+                        (_, Ordering::Greater) => match tn.right {
+                            Tree::Empty => break None,
+                            Tree::Node(ref n) => tn = n,
+                        },
+                        (_, _) => {
+                            let e = tn.elts();
+                            break e.get_local(k).map(|i| f(e, i));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn get<'a, Q>(&'a self, k: &Q) -> Option<&'a V>
+    where
+        Q: ?Sized + Ord,
+        K: Borrow<Q>,
+    {
+        self.get_gen(k, |e, i| e.val(i))
+    }
+
+    pub(crate) fn get_key<'a, Q>(&'a self, k: &Q) -> Option<&'a K>
+    where
+        Q: ?Sized + Ord,
+        K: Borrow<Q>,
+    {
+        self.get_gen(k, |e, i| e.key(i))
+    }
+
+    pub(crate) fn get_full<'a, Q>(&'a self, k: &Q) -> Option<(&'a K, &'a V)>
+    where
+        Q: ?Sized + Ord,
+        K: Borrow<Q>,
+    {
+        self.get_gen(k, |e, i| e.kv(i))
+    }
+
+    pub(crate) fn root(&self) -> Option<NodeRef<'_, K, V, P, SIZE>> {
+        match self {
+            Tree::Empty => None,
+            Tree::Node(n) => Some(NodeRef(n)),
+        }
+    }
+
+    pub(crate) fn from_root(root: Option<NodeHandle<K, V, P, SIZE>>) -> Self {
+        match root {
+            None => Tree::Empty,
+            Some(h) => Tree::Node(h.0),
+        }
+    }
+}
+
+impl<K, V, P, const SIZE: usize> Tree<K, V, P, SIZE>
+where
+    K: Ord + Clone,
+    V: Clone,
+    P: PtrAlloc<K, V, SIZE>,
+{
     pub(crate) fn range_mut_cow<'a, Q, R>(
         &'a mut self,
         r: R,
-    ) -> IterMut<'a, R, Q, K, V, SIZE>
+    ) -> IterMut<'a, R, Q, K, V, P, SIZE>
     where
         Q: Ord + ?Sized + 'a,
         K: Borrow<Q>,
@@ -903,7 +1241,7 @@ where
 
     pub(crate) fn iter_mut_cow<'a, Q>(
         &'a mut self,
-    ) -> IterMut<'a, RangeFull, Q, K, V, SIZE>
+    ) -> IterMut<'a, RangeFull, Q, K, V, P, SIZE>
     where
         Q: Ord + ?Sized + 'a,
         K: Borrow<Q>,
@@ -914,7 +1252,11 @@ where
     // This is the same as create except it makes no assumption about the tree
     // heights or tree balance, so you can pass it anything, and it will return
     // a balanced tree.
-    fn join(l: &Tree<K, V, SIZE>, elts: Chunk<K, V, SIZE>, r: &Tree<K, V, SIZE>) -> Self {
+    fn join(
+        l: &Tree<K, V, P, SIZE>,
+        elts: Chunk<K, V, P, SIZE>,
+        r: &Tree<K, V, P, SIZE>,
+    ) -> Self {
         match (l, r) {
             (Tree::Node(ln), _) if ln.height() > r.height().saturating_add(3) => {
                 Tree::rotate(&ln.left, ln.elts().clone(), &Tree::join(&ln.right, elts, r))
@@ -931,7 +1273,7 @@ where
     /// if there is a possible intersection return the intersecting
     /// chunk. In the case of an intersection there may also be an
     /// intersection at the left and/or right nodes.
-    fn split(&self, vmin: &K, vmax: &K) -> (Self, Option<Chunk<K, V, SIZE>>, Self) {
+    fn split(&self, vmin: &K, vmax: &K) -> (Self, Option<Chunk<K, V, P, SIZE>>, Self) {
         match self {
             Tree::Empty => (Tree::Empty, None, Tree::Empty),
             Tree::Node(ref n) => {
@@ -952,8 +1294,8 @@ where
     /// return from with it's current root remove, and to with the
     /// elements merged. f is passed from's value, then to's.
     fn merge_root_to<F>(
-        from: &Tree<K, V, SIZE>,
-        to: &Tree<K, V, SIZE>,
+        from: &Tree<K, V, P, SIZE>,
+        to: &Tree<K, V, P, SIZE>,
         f: &mut F,
     ) -> (Self, Self)
     where
@@ -987,8 +1329,8 @@ where
     /// + m) where n is the size of the largest tree, and m is the number of
     /// intersecting chunks.
     pub(crate) fn union<F>(
-        t0: &Tree<K, V, SIZE>,
-        t1: &Tree<K, V, SIZE>,
+        t0: &Tree<K, V, P, SIZE>,
+        t1: &Tree<K, V, P, SIZE>,
         f: &mut F,
     ) -> Self
     where
@@ -1032,8 +1374,8 @@ where
     }
 
     fn intersect_int<F>(
-        t0: &Tree<K, V, SIZE>,
-        t1: &Tree<K, V, SIZE>,
+        t0: &Tree<K, V, P, SIZE>,
+        t1: &Tree<K, V, P, SIZE>,
         r: &mut Vec<(K, V)>,
         f: &mut F,
     ) where
@@ -1077,8 +1419,8 @@ where
     }
 
     pub(crate) fn intersect<F>(
-        t0: &Tree<K, V, SIZE>,
-        t1: &Tree<K, V, SIZE>,
+        t0: &Tree<K, V, P, SIZE>,
+        t1: &Tree<K, V, P, SIZE>,
         f: &mut F,
     ) -> Self
     where
@@ -1089,7 +1431,11 @@ where
         Tree::Empty.insert_many(r.into_iter())
     }
 
-    pub(crate) fn diff<F>(t0: &Tree<K, V, SIZE>, t1: &Tree<K, V, SIZE>, f: &mut F) -> Self
+    pub(crate) fn diff<F>(
+        t0: &Tree<K, V, P, SIZE>,
+        t1: &Tree<K, V, P, SIZE>,
+        f: &mut F,
+    ) -> Self
     where
         F: FnMut(&K, &V, &V) -> Option<V>,
     {
@@ -1101,37 +1447,17 @@ where
         t0.update_many(actions, &mut |k, v, _| v.map(|v| (k, v)))
     }
 
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            Tree::Empty => 0,
-            Tree::Node(n) => {
-                // on a 64 bit platform usize == u64, and on a 32 bit
-                // platform there can't be enough elements to overflow
-                // a u32
-                let size_of_children = (n.height_and_size & 0x00ffffff_ffffffff) as usize;
-                n.elts().len() + size_of_children
-            }
-        }
-    }
-
-    fn height(&self) -> u8 {
-        match self {
-            Tree::Empty => 0,
-            Tree::Node(ref n) => n.height(),
-        }
-    }
-
     #[cfg(feature = "pool")]
     fn create(
-        l: &Tree<K, V, SIZE>,
-        elts: Chunk<K, V, SIZE>,
-        r: &Tree<K, V, SIZE>,
+        l: &Tree<K, V, P, SIZE>,
+        elts: Chunk<K, V, P, SIZE>,
+        r: &Tree<K, V, P, SIZE>,
     ) -> Self {
         let (min_key, max_key) = elts.min_max_key().unwrap();
         let height_and_size =
             pack_height_and_size(1 + max(l.height(), r.height()), l.len() + r.len());
-        let mut t = take::<Node<K, V, SIZE>>();
-        let inner = Arc::get_mut(&mut t.0).unwrap();
+        let mut t = Node::take_empty();
+        let inner = P::node_get_mut(&mut t.0).unwrap();
         inner.live = MaybeUninit::new(Live {
             elts,
             min_key,
@@ -1140,14 +1466,15 @@ where
         inner.left = l.clone();
         inner.right = r.clone();
         inner.height_and_size = height_and_size;
+        t.refresh_acyclic();
         Tree::Node(t)
     }
 
     #[cfg(not(feature = "pool"))]
     fn create(
-        l: &Tree<K, V, SIZE>,
-        elts: Chunk<K, V, SIZE>,
-        r: &Tree<K, V, SIZE>,
+        l: &Tree<K, V, P, SIZE>,
+        elts: Chunk<K, V, P, SIZE>,
+        r: &Tree<K, V, P, SIZE>,
     ) -> Self {
         let (min_key, max_key) = elts.min_max_key().unwrap();
         let height_and_size =
@@ -1160,10 +1487,10 @@ where
             right: r.clone(),
             height_and_size,
         };
-        Tree::Node(Node(Arc::new(n)))
+        Tree::Node(Node(P::new_node(n)))
     }
 
-    fn in_bal(l: &Tree<K, V, SIZE>, r: &Tree<K, V, SIZE>) -> bool {
+    fn in_bal(l: &Tree<K, V, P, SIZE>, r: &Tree<K, V, P, SIZE>) -> bool {
         let (hl, hr) = (l.height(), r.height());
         (hl <= hr.saturating_add(2)) && (hr <= hl.saturating_add(2))
     }
@@ -1205,9 +1532,9 @@ where
 
     // `l` and `r` are balanced and their heights are within 3 of each other
     fn rotate(
-        l: &Tree<K, V, SIZE>,
-        elts: Chunk<K, V, SIZE>,
-        r: &Tree<K, V, SIZE>,
+        l: &Tree<K, V, P, SIZE>,
+        elts: Chunk<K, V, P, SIZE>,
+        r: &Tree<K, V, P, SIZE>,
     ) -> Self {
         let (hl, hr) = (l.height(), r.height());
         debug_assert!(hl <= hr.saturating_add(3) && hr <= hl.saturating_add(3));
@@ -1260,7 +1587,11 @@ where
         }
     }
 
-    fn bal(l: &Tree<K, V, SIZE>, elts: Chunk<K, V, SIZE>, r: &Tree<K, V, SIZE>) -> Self {
+    fn bal(
+        l: &Tree<K, V, P, SIZE>,
+        elts: Chunk<K, V, P, SIZE>,
+        r: &Tree<K, V, P, SIZE>,
+    ) -> Self {
         Tree::join(l, elts, r).compact()
     }
 
@@ -1374,66 +1705,102 @@ where
                     None
                 }
             },
-            Tree::Node(ref mut tn) => {
-                let tn = tn.make_mut();
-                let leaf = match (&tn.left, &tn.right) {
-                    (&Tree::Empty, &Tree::Empty) => true,
-                    (_, _) => false,
-                };
-                match tn.elts_mut().update_mut(q, d, leaf, f) {
-                    MutUpdate::UpdateLeft(k, d) => {
-                        let prev = tn.left.update_cow(k, d, f);
-                        if !Tree::in_bal(&tn.left, &tn.right) {
-                            *self = Tree::bal(&tn.left, tn.elts().clone(), &tn.right)
-                        } else {
-                            tn.update_height_and_size();
-                        }
-                        prev
-                    }
-                    MutUpdate::UpdateRight(k, d) => {
-                        let prev = tn.right.update_cow(k, d, f);
-                        if !Tree::in_bal(&tn.left, &tn.right) {
-                            *self = Tree::bal(&tn.left, tn.elts().clone(), &tn.right)
-                        } else {
-                            tn.update_height_and_size();
-                        }
-                        prev
-                    }
-                    MutUpdate::Updated { overflow, previous } => match overflow {
-                        None => {
-                            if tn.elts().len() > 0 {
-                                tn.mutated();
-                                previous
-                            } else {
-                                let l = mem::replace(&mut tn.left, Tree::Empty);
-                                let r = mem::replace(&mut tn.right, Tree::Empty);
-                                *self = Tree::Empty;
-                                *self = Tree::concat(&l, &r);
-                                previous
-                            }
-                        }
-                        Some((ovk, ovv)) => {
-                            tn.mutated();
-                            let _ = tn.right.insert_cow(ovk, ovv);
-                            if tn.elts().len() > 0 {
-                                if !Tree::in_bal(&tn.left, &tn.right) {
-                                    *self =
-                                        Tree::bal(&tn.left, tn.elts().clone(), &tn.right);
-                                    previous
-                                } else {
-                                    tn.update_height_and_size();
-                                    previous
-                                }
-                            } else {
-                                let l = mem::replace(&mut tn.left, Tree::Empty);
-                                let r = mem::replace(&mut tn.right, Tree::Empty);
-                                *self = Tree::Empty;
-                                *self = Tree::concat(&l, &r);
-                                previous
-                            }
-                        }
-                    },
+            Tree::Node(ref mut node) => {
+                enum After<
+                    K: Ord + Clone,
+                    V: Clone,
+                    P: PtrMode<K, V, SIZE>,
+                    const SIZE: usize,
+                > {
+                    Replace(Tree<K, V, P, SIZE>),
+                    Concat(Tree<K, V, P, SIZE>, Tree<K, V, P, SIZE>),
+                    Refresh,
                 }
+                let (res, after) = {
+                    let tn = node.make_mut();
+                    let leaf = match (&tn.left, &tn.right) {
+                        (&Tree::Empty, &Tree::Empty) => true,
+                        (_, _) => false,
+                    };
+                    match tn.elts_mut().update_mut(q, d, leaf, f) {
+                        MutUpdate::UpdateLeft(k, d) => {
+                            let prev = tn.left.update_cow(k, d, f);
+                            if !Tree::in_bal(&tn.left, &tn.right) {
+                                (
+                                    prev,
+                                    After::Replace(Tree::bal(
+                                        &tn.left,
+                                        tn.elts().clone(),
+                                        &tn.right,
+                                    )),
+                                )
+                            } else {
+                                tn.update_height_and_size();
+                                (prev, After::Refresh)
+                            }
+                        }
+                        MutUpdate::UpdateRight(k, d) => {
+                            let prev = tn.right.update_cow(k, d, f);
+                            if !Tree::in_bal(&tn.left, &tn.right) {
+                                (
+                                    prev,
+                                    After::Replace(Tree::bal(
+                                        &tn.left,
+                                        tn.elts().clone(),
+                                        &tn.right,
+                                    )),
+                                )
+                            } else {
+                                tn.update_height_and_size();
+                                (prev, After::Refresh)
+                            }
+                        }
+                        MutUpdate::Updated { overflow, previous } => match overflow {
+                            None => {
+                                if tn.elts().len() > 0 {
+                                    tn.mutated();
+                                    (previous, After::Refresh)
+                                } else {
+                                    let l = mem::replace(&mut tn.left, Tree::Empty);
+                                    let r = mem::replace(&mut tn.right, Tree::Empty);
+                                    (previous, After::Concat(l, r))
+                                }
+                            }
+                            Some((ovk, ovv)) => {
+                                tn.mutated();
+                                let _ = tn.right.insert_cow(ovk, ovv);
+                                if tn.elts().len() > 0 {
+                                    if !Tree::in_bal(&tn.left, &tn.right) {
+                                        (
+                                            previous,
+                                            After::Replace(Tree::bal(
+                                                &tn.left,
+                                                tn.elts().clone(),
+                                                &tn.right,
+                                            )),
+                                        )
+                                    } else {
+                                        tn.update_height_and_size();
+                                        (previous, After::Refresh)
+                                    }
+                                } else {
+                                    let l = mem::replace(&mut tn.left, Tree::Empty);
+                                    let r = mem::replace(&mut tn.right, Tree::Empty);
+                                    (previous, After::Concat(l, r))
+                                }
+                            }
+                        },
+                    }
+                };
+                match after {
+                    After::Replace(next) => *self = next,
+                    After::Concat(l, r) => {
+                        *self = Tree::Empty;
+                        *self = Tree::concat(&l, &r);
+                    }
+                    After::Refresh => node.refresh_acyclic(),
+                }
+                res
             }
         }
     }
@@ -1500,7 +1867,7 @@ where
         self.update_cow(k, v, &mut |k, v, _| Some((k, v)))
     }
 
-    fn min_elts<'a>(&'a self) -> Option<&'a Chunk<K, V, SIZE>> {
+    fn min_elts<'a>(&'a self) -> Option<&'a Chunk<K, V, P, SIZE>> {
         match self {
             Tree::Empty => None,
             Tree::Node(ref tn) => match tn.left {
@@ -1522,7 +1889,7 @@ where
         }
     }
 
-    fn concat(l: &Tree<K, V, SIZE>, r: &Tree<K, V, SIZE>) -> Tree<K, V, SIZE> {
+    fn concat(l: &Tree<K, V, P, SIZE>, r: &Tree<K, V, P, SIZE>) -> Tree<K, V, P, SIZE> {
         match (l, r) {
             (Tree::Empty, _) => r.clone(),
             (_, Tree::Empty) => l.clone(),
@@ -1571,102 +1938,63 @@ where
     {
         match self {
             Tree::Empty => None,
-            Tree::Node(ref mut tn) => {
-                let tn = tn.make_mut();
-                match tn.elts().get(k) {
-                    Loc::NotPresent(_) => None,
-                    Loc::Here(i) => {
-                        if tn.elts().len() == 1 {
-                            let next = Tree::concat(&tn.left, &tn.right);
-                            let (_, p) = tn.elts_mut().remove_elt_at_mut(i);
-                            *self = next;
-                            Some(p)
-                        } else {
-                            let (_, p) = tn.elts_mut().remove_elt_at_mut(i);
-                            tn.mutated();
-                            Some(p)
+            Tree::Node(ref mut node) => {
+                let (res, replace) = {
+                    let tn = node.make_mut();
+                    match tn.elts().get(k) {
+                        Loc::NotPresent(_) => (None, None),
+                        Loc::Here(i) => {
+                            if tn.elts().len() == 1 {
+                                let next = Tree::concat(&tn.left, &tn.right);
+                                let (_, p) = tn.elts_mut().remove_elt_at_mut(i);
+                                (Some(p), Some(next))
+                            } else {
+                                let (_, p) = tn.elts_mut().remove_elt_at_mut(i);
+                                tn.mutated();
+                                (Some(p), None)
+                            }
+                        }
+                        Loc::InLeft => {
+                            let p = tn.left.remove_cow(k);
+                            if !Tree::in_bal(&tn.left, &tn.right) {
+                                (
+                                    p,
+                                    Some(Tree::bal(
+                                        &tn.left,
+                                        tn.elts().clone(),
+                                        &tn.right,
+                                    )),
+                                )
+                            } else {
+                                tn.update_height_and_size();
+                                (p, None)
+                            }
+                        }
+                        Loc::InRight => {
+                            let p = tn.right.remove_cow(k);
+                            if !Tree::in_bal(&tn.left, &tn.right) {
+                                (
+                                    p,
+                                    Some(Tree::bal(
+                                        &tn.left,
+                                        tn.elts().clone(),
+                                        &tn.right,
+                                    )),
+                                )
+                            } else {
+                                tn.update_height_and_size();
+                                (p, None)
+                            }
                         }
                     }
-                    Loc::InLeft => {
-                        let p = tn.left.remove_cow(k);
-                        if !Tree::in_bal(&tn.left, &tn.right) {
-                            *self = Tree::bal(&tn.left, tn.elts().clone(), &tn.right);
-                        } else {
-                            tn.update_height_and_size()
-                        }
-                        p
-                    }
-                    Loc::InRight => {
-                        let p = tn.right.remove_cow(k);
-                        if !Tree::in_bal(&tn.left, &tn.right) {
-                            *self = Tree::bal(&tn.left, tn.elts().clone(), &tn.right);
-                        } else {
-                            tn.update_height_and_size()
-                        }
-                        p
-                    }
+                };
+                match replace {
+                    Some(next) => *self = next,
+                    None => node.refresh_acyclic(),
                 }
+                res
             }
         }
-    }
-
-    // this is structured as a loop so that the optimizer can inline
-    // the closure argument. Sadly it doesn't do that if get_gen is a
-    // recursive function, and the difference is >10%. True as of
-    // 2018-07-19
-    fn get_gen<'a, Q, F, R>(&'a self, k: &Q, f: F) -> Option<R>
-    where
-        Q: ?Sized + Ord,
-        K: Borrow<Q>,
-        F: FnOnce(&'a Chunk<K, V, SIZE>, usize) -> R,
-        R: 'a,
-    {
-        match self {
-            Tree::Empty => None,
-            Tree::Node(n) => {
-                let mut tn = n;
-                loop {
-                    match (k.cmp(tn.min_key().borrow()), k.cmp(tn.max_key().borrow())) {
-                        (Ordering::Less, _) => match tn.left {
-                            Tree::Empty => break None,
-                            Tree::Node(ref n) => tn = n,
-                        },
-                        (_, Ordering::Greater) => match tn.right {
-                            Tree::Empty => break None,
-                            Tree::Node(ref n) => tn = n,
-                        },
-                        (_, _) => {
-                            let e = tn.elts();
-                            break e.get_local(k).map(|i| f(e, i));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    pub(crate) fn get<'a, Q>(&'a self, k: &Q) -> Option<&'a V>
-    where
-        Q: ?Sized + Ord,
-        K: Borrow<Q>,
-    {
-        self.get_gen(k, |e, i| e.val(i))
-    }
-
-    pub(crate) fn get_key<'a, Q>(&'a self, k: &Q) -> Option<&'a K>
-    where
-        Q: ?Sized + Ord,
-        K: Borrow<Q>,
-    {
-        self.get_gen(k, |e, i| e.key(i))
-    }
-
-    pub(crate) fn get_full<'a, Q>(&'a self, k: &Q) -> Option<(&'a K, &'a V)>
-    where
-        Q: ?Sized + Ord,
-        K: Borrow<Q>,
-    {
-        self.get_gen(k, |e, i| e.kv(i))
     }
 
     pub(crate) fn get_mut_cow<'a, Q>(&'a mut self, k: &Q) -> Option<&'a mut V>
@@ -1702,37 +2030,25 @@ where
             }
         }
     }
-
-    pub(crate) fn root(&self) -> Option<NodeRef<'_, K, V, SIZE>> {
-        match self {
-            Tree::Empty => None,
-            Tree::Node(n) => Some(NodeRef(n)),
-        }
-    }
-
-    pub(crate) fn from_root(root: Option<NodeHandle<K, V, SIZE>>) -> Self {
-        match root {
-            None => Tree::Empty,
-            Some(h) => Tree::Node(h.0),
-        }
-    }
 }
 
-impl<K, V, const SIZE: usize> Tree<K, V, SIZE>
+impl<K, V, P, const SIZE: usize> Tree<K, V, P, SIZE>
 where
     K: Ord + Clone + Debug,
     V: Clone + Debug,
+    P: PtrMode<K, V, SIZE>,
 {
     #[allow(dead_code)]
     pub(crate) fn invariant(&self) -> () {
-        fn in_range<K, V, const SIZE: usize>(
+        fn in_range<K, V, P, const SIZE: usize>(
             lower: Option<&K>,
             upper: Option<&K>,
-            elts: &Chunk<K, V, SIZE>,
+            elts: &Chunk<K, V, P, SIZE>,
         ) -> bool
         where
             K: Ord + Clone + Debug,
             V: Clone + Debug,
+            P: PtrMode<K, V, SIZE>,
         {
             (match lower {
                 None => true,
@@ -1747,10 +2063,11 @@ where
             })
         }
 
-        fn sorted<K, V, const SIZE: usize>(elts: &Chunk<K, V, SIZE>) -> bool
+        fn sorted<K, V, P, const SIZE: usize>(elts: &Chunk<K, V, P, SIZE>) -> bool
         where
             K: Ord + Clone + Debug,
             V: Clone + Debug,
+            P: PtrMode<K, V, SIZE>,
         {
             if elts.len() == 1 {
                 true
@@ -1766,8 +2083,8 @@ where
             }
         }
 
-        fn check<K, V, const SIZE: usize>(
-            t: &Tree<K, V, SIZE>,
+        fn check<K, V, P, const SIZE: usize>(
+            t: &Tree<K, V, P, SIZE>,
             lower: Option<&K>,
             upper: Option<&K>,
             len: usize,
@@ -1775,6 +2092,7 @@ where
         where
             K: Ord + Clone + Debug,
             V: Clone + Debug,
+            P: PtrMode<K, V, SIZE>,
         {
             match *t {
                 Tree::Empty => (0, len),
@@ -1827,23 +2145,31 @@ where
 ///
 /// [`identity`]: NodeRef::identity
 /// [`keep`]: NodeRef::keep
-pub struct NodeRef<'a, K: Ord + Clone, V: Clone, const SIZE: usize>(&'a Node<K, V, SIZE>);
+pub struct NodeRef<
+    'a,
+    K: Ord + Clone,
+    V: Clone,
+    P: PtrMode<K, V, SIZE>,
+    const SIZE: usize,
+>(&'a Node<K, V, P, SIZE>);
 
-impl<'a, K: Ord + Clone, V: Clone, const SIZE: usize> NodeRef<'a, K, V, SIZE> {
+impl<'a, K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize>
+    NodeRef<'a, K, V, P, SIZE>
+{
     /// The node's allocation address: equal for two views of one node,
     /// distinct for two nodes that are both alive.
     pub fn identity(&self) -> usize {
-        Arc::as_ptr(self.0.arc()) as *const () as usize
+        P::node_as_ptr(self.0.ptr()) as *const () as usize
     }
 
     /// How many owners the node has: the maps whose root it is, the
     /// nodes it is a subtree of, and the handles that keep it.
     pub fn strong_count(&self) -> usize {
-        Arc::strong_count(self.0.arc())
+        P::node_strong_count(self.0.ptr())
     }
 
     /// An owned reference to this node.
-    pub fn keep(&self) -> NodeHandle<K, V, SIZE> {
+    pub fn keep(&self) -> NodeHandle<K, V, P, SIZE> {
         NodeHandle(self.0.clone())
     }
 
@@ -1854,18 +2180,18 @@ impl<'a, K: Ord + Clone, V: Clone, const SIZE: usize> NodeRef<'a, K, V, SIZE> {
 
     /// The node's pairs in key order.
     pub fn pairs(&self) -> impl Iterator<Item = (&'a K, &'a V)> + 'a {
-        let node: &'a Node<K, V, SIZE> = self.0;
-        let chunk: &'a Chunk<K, V, SIZE> = node.elts();
+        let node: &'a Node<K, V, P, SIZE> = self.0;
+        let chunk: &'a Chunk<K, V, P, SIZE> = node.elts();
         (0..chunk.len()).map(move |i| chunk.kv(i))
     }
 
-    pub fn left(&self) -> Option<NodeRef<'a, K, V, SIZE>> {
-        let node: &'a Node<K, V, SIZE> = self.0;
+    pub fn left(&self) -> Option<NodeRef<'a, K, V, P, SIZE>> {
+        let node: &'a Node<K, V, P, SIZE> = self.0;
         node.left.root()
     }
 
-    pub fn right(&self) -> Option<NodeRef<'a, K, V, SIZE>> {
-        let node: &'a Node<K, V, SIZE> = self.0;
+    pub fn right(&self) -> Option<NodeRef<'a, K, V, P, SIZE>> {
+        let node: &'a Node<K, V, P, SIZE> = self.0;
         node.right.root()
     }
 }
@@ -1874,26 +2200,57 @@ impl<'a, K: Ord + Clone, V: Clone, const SIZE: usize> NodeRef<'a, K, V, SIZE> {
 /// map is assembled from handles with `Map::from_root`.
 ///
 /// [`create`]: NodeHandle::create
-pub struct NodeHandle<K: Ord + Clone, V: Clone, const SIZE: usize>(Node<K, V, SIZE>);
+pub struct NodeHandle<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize>(
+    Node<K, V, P, SIZE>,
+);
 
-impl<K: Ord + Clone, V: Clone, const SIZE: usize> Debug for NodeHandle<K, V, SIZE> {
+#[cfg(feature = "gc")]
+unsafe impl<K, V, const SIZE: usize> trashpit::Trace for NodeHandle<K, V, GcMode, SIZE>
+where
+    K: Ord + Clone + trashpit::Trace + 'static,
+    V: Clone + trashpit::Trace + 'static,
+{
+    const MAY_CYCLE: bool = K::MAY_CYCLE || V::MAY_CYCLE;
+
+    #[inline]
+    fn is_acyclic(&self) -> bool {
+        self.0.is_acyclic()
+    }
+
+    #[inline]
+    fn trace(&self, visitor: &mut trashpit::Visitor<'_>) -> trashpit::TraceResult {
+        self.0.trace(visitor)
+    }
+}
+
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Debug
+    for NodeHandle<K, V, P, SIZE>
+{
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let v = self.view();
         write!(f, "NodeHandle({:#x}, {} pairs)", v.identity(), v.len())
     }
 }
 
-impl<K: Ord + Clone, V: Clone, const SIZE: usize> Clone for NodeHandle<K, V, SIZE> {
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Clone
+    for NodeHandle<K, V, P, SIZE>
+{
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
 }
 
-impl<K: Ord + Clone, V: Clone, const SIZE: usize> NodeHandle<K, V, SIZE> {
-    pub fn view(&self) -> NodeRef<'_, K, V, SIZE> {
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize>
+    NodeHandle<K, V, P, SIZE>
+{
+    pub fn view(&self) -> NodeRef<'_, K, V, P, SIZE> {
         NodeRef(&self.0)
     }
+}
 
+impl<K: Ord + Clone, V: Clone, P: PtrAlloc<K, V, SIZE>, const SIZE: usize>
+    NodeHandle<K, V, P, SIZE>
+{
     /// A node holding `pairs` above `left` and below `right`.
     ///
     /// # Safety

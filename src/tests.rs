@@ -1,4 +1,4 @@
-use crate::{avl, chunk::DEFAULT_SIZE, map::MapM, set::SetM};
+use crate::{avl, chunk::DEFAULT_SIZE, map::MapM, ptr::ArcMode, set::SetM};
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec, vec::Vec};
 use arcstr::ArcStr;
 use compact_str::CompactString;
@@ -198,7 +198,7 @@ fn permutation<T: Clone>(v: &Vec<T>) -> Vec<T> {
     v
 }
 
-fn insert<I, K, V>(r: I) -> avl::Tree<K, V, DEFAULT_SIZE>
+fn insert<I, K, V>(r: I) -> avl::Tree<K, V, ArcMode, DEFAULT_SIZE>
 where
     I: IntoIterator<Item = (K, V)>,
     K: Ord + Clone + Debug,
@@ -261,7 +261,7 @@ where
 {
     let mut v = randvec::<(K, V)>(SIZE);
     dedup_with(&mut v, |(ref k, _)| k);
-    let mut t = avl::Tree::<_, _, DEFAULT_SIZE>::new();
+    let mut t = avl::Tree::<_, _, ArcMode, DEFAULT_SIZE>::new();
     for (k, v) in &v {
         let (tn, p) = t.insert(k.clone(), v.clone());
         assert_eq!(p, None);
@@ -350,8 +350,8 @@ fn test_insert_many_small() {
     let v: Vec<i32> = vec![
         1, 9, 16, 11, 7, 12, 8, 12, 12, 11, 9, 12, 9, 7, 16, 9, 1, 9, 1, 1, 22, 112,
     ];
-    let mut t =
-        avl::Tree::<_, _, DEFAULT_SIZE>::new().insert_many(v.iter().map(|k| (*k, *k)));
+    let mut t = avl::Tree::<_, _, ArcMode, DEFAULT_SIZE>::new()
+        .insert_many(v.iter().map(|k| (*k, *k)));
     t.invariant();
     for k in &v {
         assert_eq!(t.get(k).unwrap(), k)
@@ -397,7 +397,7 @@ where
 {
     let mut v = randvec::<(K, V)>(SIZE);
     dedup_with(&mut v, |(ref k, _)| k);
-    let mut t = avl::Tree::<_, _, DEFAULT_SIZE>::new()
+    let mut t = avl::Tree::<_, _, ArcMode, DEFAULT_SIZE>::new()
         .insert_many(v.iter().map(|(k, v)| (k.clone(), v.clone())));
     t.invariant();
     for (k, v) in &v {
@@ -1982,15 +1982,15 @@ mod contract {
     #[cfg(feature = "pool")]
     #[test]
     fn a_zero_sized_key_has_pools_of_its_own() {
-        use crate::{avl::Node, chunk::Chunk, set::Set};
+        use crate::{avl::Node, chunk::Chunk, ptr::ArcMode, set::Set};
         use poolshark::IsoPoolable;
         assert_ne!(
-            <Node<(), u64, 8> as IsoPoolable>::DISCRIMINANT,
-            <Node<u64, (), 8> as IsoPoolable>::DISCRIMINANT
+            <Node<(), u64, ArcMode, 8> as IsoPoolable>::DISCRIMINANT,
+            <Node<u64, (), ArcMode, 8> as IsoPoolable>::DISCRIMINANT
         );
         assert_ne!(
-            <Chunk<(), u64, 8> as IsoPoolable>::DISCRIMINANT,
-            <Chunk<u64, (), 8> as IsoPoolable>::DISCRIMINANT
+            <Chunk<(), u64, ArcMode, 8> as IsoPoolable>::DISCRIMINANT,
+            <Chunk<u64, (), ArcMode, 8> as IsoPoolable>::DISCRIMINANT
         );
         drop(core::iter::once(((), 1)).collect::<Map<(), u64, 8>>());
         let s: Set<u64, 8> = (0..3).collect();
@@ -2689,6 +2689,714 @@ mod non_total_ord {
         assert!(m.len() > 0);
         for i in 0..600 {
             m = m.remove(&Bad(i)).0;
+        }
+    }
+}
+
+mod rc_tests {
+    use crate::rc::{
+        map::{Map as RcMap, MapM as RcMapM, NodeHandle as RcNodeHandle},
+        set::{Set as RcSet, SetM as RcSetM},
+    };
+    use alloc::{rc::Rc, vec::Vec};
+    use core::{cell::Cell, iter::FromIterator};
+
+    #[test]
+    fn rc_map_crud_cow_and_snapshots() {
+        type M = RcMap<i32, i32, 4>;
+        let mut m = M::new();
+        for i in 0..100 {
+            let (m2, prev) = m.insert(i, i * 10);
+            assert_eq!(prev, None);
+            m = m2;
+        }
+        m.invariant();
+        assert_eq!(m.len(), 100);
+        assert_eq!(m.strong_count(), 1);
+        assert_eq!(m.weak_count(), 0);
+
+        let snap = m.clone();
+        assert_eq!(m.strong_count(), 2);
+        let weak = m.downgrade();
+        assert_eq!(m.weak_count(), 1);
+        assert_eq!(weak.upgrade().as_ref(), Some(&snap));
+
+        for i in 0..50 {
+            assert_eq!(m.insert_cow(i, i * 100), Some(i * 10));
+        }
+        for i in 50..75 {
+            assert_eq!(m.remove_cow(&i), Some(i * 10));
+        }
+        *m.get_mut_cow(&99).unwrap() = -1;
+        *m.get_or_insert_cow(200, || 2000) += 1;
+        *m.get_or_default_cow(201) = 42;
+        m[&98] = -2;
+        m.invariant();
+        snap.invariant();
+
+        assert_eq!(snap.len(), 100);
+        assert_eq!(snap.get(&0), Some(&0));
+        assert_eq!(snap.get(&50), Some(&500));
+        assert_eq!(snap.get(&99), Some(&990));
+
+        assert_eq!(m.get(&1), Some(&100));
+        assert_eq!(m.get(&50), None);
+        assert_eq!(m.get(&98), Some(&-2));
+        assert_eq!(m.get(&99), Some(&-1));
+        assert_eq!(m.get(&200), Some(&2001));
+        assert_eq!(m.get(&201), Some(&42));
+
+        drop(snap);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn rc_map_range_and_iter_mut_cow() {
+        type M = RcMap<i32, i32, 4>;
+        let mut m: M = (0..60).map(|i| (i, i)).collect();
+        let snap = m.clone();
+
+        let fwd: Vec<_> = m.range(10..20).map(|(&k, &v)| (k, v)).collect();
+        let rev: Vec<_> = m.range(10..20).rev().map(|(&k, &v)| (k, v)).collect();
+        assert_eq!(fwd, (10..20).map(|i| (i, i)).collect::<Vec<_>>());
+        assert_eq!(rev, (10..20).rev().map(|i| (i, i)).collect::<Vec<_>>());
+
+        let mut it = m.range_mut_cow(10..30);
+        while let Some((&k, v)) = it.next() {
+            *v += 1000;
+            if let Some((&kb, vb)) = it.next_back() {
+                assert!(kb > k);
+                *vb += 2000;
+            }
+        }
+        m.invariant();
+        for i in 0..60 {
+            assert_eq!(snap.get(&i), Some(&i));
+            let expected = if (10..20).contains(&i) {
+                i + 1000
+            } else if (20..30).contains(&i) {
+                i + 2000
+            } else {
+                i
+            };
+            assert_eq!(m.get(&i), Some(&expected));
+        }
+    }
+
+    #[test]
+    fn rc_map_set_ops_and_node_handles() {
+        type M = RcMap<i32, i32, 4>;
+        let a: M = (0..40).map(|k| (k, 1)).collect();
+        let b: M = (20..60).map(|k| (k, 2)).collect();
+        let u = a.union(&b, |_, v0, v1| Some(v0 + v1));
+        let inter = a.intersect(&b, |_, v0, v1| Some(v0 + v1));
+        let d = a.diff(&b, |_, _, _| None);
+        u.invariant();
+        inter.invariant();
+        d.invariant();
+        assert_eq!(u.len(), 60);
+        assert_eq!(inter.len(), 20);
+        assert_eq!(d.len(), 20);
+        assert_eq!(u.get(&25), Some(&3));
+        assert_eq!(inter.get(&25), Some(&3));
+        assert_eq!(d.get(&10), Some(&1));
+        assert_eq!(d.get(&25), None);
+
+        fn rebuild(
+            n: Option<crate::rc::map::NodeRef<'_, i32, i32, 4>>,
+        ) -> Option<RcNodeHandle<i32, i32, 4>> {
+            let n = n?;
+            let left = rebuild(n.left());
+            let right = rebuild(n.right());
+            let pairs: Vec<_> = n.pairs().map(|(&k, &v)| (k, v)).collect();
+            Some(unsafe { RcNodeHandle::create(left, pairs, right) })
+        }
+        let cloned_tree = M::from_root(rebuild(u.root()));
+        cloned_tree.invariant();
+        assert_eq!(cloned_tree, u);
+
+        let root_ref = u.root().unwrap();
+        let kept = root_ref.keep();
+        assert_eq!(kept.view().identity(), root_ref.identity());
+        assert_eq!(kept.view().strong_count(), 2);
+    }
+
+    #[test]
+    fn rc_non_send_values_and_set() {
+        #[derive(Clone, Debug)]
+        struct LocalCell(Rc<Cell<i32>>);
+        impl PartialEq for LocalCell {
+            fn eq(&self, other: &Self) -> bool {
+                self.0.get() == other.0.get()
+            }
+        }
+        impl Eq for LocalCell {}
+        impl PartialOrd for LocalCell {
+            fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for LocalCell {
+            fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+                self.0.get().cmp(&other.0.get())
+            }
+        }
+
+        let mut m: RcMapM<i32, LocalCell> = RcMapM::new();
+        let c = LocalCell(Rc::new(Cell::new(7)));
+        m.insert_cow(1, c.clone());
+        c.0.set(99);
+        assert_eq!(m.get(&1).unwrap().0.get(), 99);
+
+        let s0: RcSet<i32, 4> = RcSet::from_iter(0..30);
+        let s1: RcSet<i32, 4> = RcSet::from_iter(15..45);
+        assert_eq!(s0.union(&s1).len(), 45);
+        assert_eq!(s0.intersect(&s1).len(), 15);
+        assert_eq!(s0.diff(&s1).len(), 15);
+        let w = s0.downgrade();
+        assert_eq!(w.upgrade().as_ref(), Some(&s0));
+        drop(s0);
+        assert!(w.upgrade().is_none());
+
+        let mut sc: RcSetM<LocalCell> = RcSetM::new();
+        assert!(!sc.insert_cow(LocalCell(Rc::new(Cell::new(1)))));
+        assert!(sc.insert_cow(LocalCell(Rc::new(Cell::new(1)))));
+        assert!(sc.contains(&LocalCell(Rc::new(Cell::new(1)))));
+        assert!(sc.remove_cow(&LocalCell(Rc::new(Cell::new(1)))));
+        assert_eq!(sc.len(), 0);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn rc_serde_roundtrip() {
+        let m: RcMapM<i32, i32> = (0..100).map(|i| (i, i * 3)).collect();
+        let json = serde_json::to_string(&m).unwrap();
+        let m2: RcMapM<i32, i32> = serde_json::from_str(&json).unwrap();
+        assert_eq!(m, m2);
+
+        let s: RcSetM<i32> = (0..100).collect();
+        let json = serde_json::to_string(&s).unwrap();
+        let s2: RcSetM<i32> = serde_json::from_str(&json).unwrap();
+        assert_eq!(s, s2);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn rc_into_par_iter() {
+        use rayon::prelude::*;
+        let m: RcMapM<i32, i32> = (0..200).map(|i| (i, i)).collect();
+        let sum: i32 = (&m).into_par_iter().map(|(_, &v)| v).sum();
+        assert_eq!(sum, (0..200).sum::<i32>());
+
+        let s: RcSetM<i32> = (0..200).collect();
+        let ssum: i32 = (&s).into_par_iter().copied().sum();
+        assert_eq!(ssum, (0..200).sum::<i32>());
+    }
+
+    #[cfg(feature = "pool")]
+    #[test]
+    fn pool_discriminants_are_distinct_across_modes() {
+        use crate::{
+            avl::Node,
+            chunk::Chunk,
+            map::Map as ArcMap,
+            ptr::{ArcMode, RcMode},
+        };
+        use poolshark::IsoPoolable;
+
+        assert_ne!(
+            <Node<u64, u64, ArcMode, 4> as IsoPoolable>::DISCRIMINANT,
+            <Node<u64, u64, RcMode, 4> as IsoPoolable>::DISCRIMINANT,
+        );
+        assert_ne!(
+            <Chunk<u64, u64, ArcMode, 4> as IsoPoolable>::DISCRIMINANT,
+            <Chunk<u64, u64, RcMode, 4> as IsoPoolable>::DISCRIMINANT,
+        );
+
+        // Interleave Arc and Rc allocations of the same (K, V, SIZE) on one thread.
+        for round in 0..20u64 {
+            let a: ArcMap<u64, u64, 4> = (0..32).map(|i| (i, i + round)).collect();
+            let r: RcMap<u64, u64, 4> = (0..32).map(|i| (i, i + round + 1)).collect();
+            assert_eq!(a.get(&15), Some(&(15 + round)));
+            assert_eq!(r.get(&15), Some(&(15 + round + 1)));
+            drop(a);
+            drop(r);
+        }
+    }
+}
+
+#[cfg(feature = "gc")]
+mod gc_tests {
+    use crate::gc::{
+        map::{
+            Map as GcMap, MapM as GcMapM, NodeHandle as GcNodeHandle,
+            WeakMapRef as GcWeakMapRef,
+        },
+        set::{Set as GcSet, SetM as GcSetM, WeakSetRef as GcWeakSetRef},
+    };
+    use core::{
+        cmp::Ordering,
+        sync::atomic::{AtomicUsize, Ordering as AOrd},
+    };
+    use std::sync::Arc as StdArc;
+    use trashpit::{Gc, GcMutex, Trace, TraceResult, Visitor};
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    struct DropToken(StdArc<AtomicUsize>);
+
+    impl DropToken {
+        fn new(counter: &StdArc<AtomicUsize>) -> Self {
+            counter.fetch_add(1, AOrd::SeqCst);
+            Self(counter.clone())
+        }
+    }
+
+    impl Clone for DropToken {
+        fn clone(&self) -> Self {
+            self.0.fetch_add(1, AOrd::SeqCst);
+            Self(self.0.clone())
+        }
+    }
+
+    impl Drop for DropToken {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, AOrd::SeqCst);
+        }
+    }
+
+    unsafe impl Trace for DropToken {
+        const MAY_CYCLE: bool = false;
+        fn is_acyclic(&self) -> bool {
+            true
+        }
+        fn trace(&self, _visitor: &mut Visitor<'_>) -> TraceResult {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone)]
+    enum DynVal {
+        Int(#[allow(dead_code)] i32),
+        Cycle(
+            Gc<GcMutex<Option<GcMap<i32, DynVal, 4>>>>,
+            #[allow(dead_code)] DropToken,
+        ),
+    }
+
+    unsafe impl Trace for DynVal {
+        const MAY_CYCLE: bool = true;
+
+        fn is_acyclic(&self) -> bool {
+            match self {
+                DynVal::Int(_) => true,
+                DynVal::Cycle(g, _) => g.is_acyclic(),
+            }
+        }
+
+        fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+            match self {
+                DynVal::Int(_) => Ok(()),
+                DynVal::Cycle(g, _) => g.trace(visitor),
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct CyclicKey {
+        id: i32,
+        back: Gc<GcMutex<Option<GcSet<CyclicKey, 4>>>>,
+        _token: DropToken,
+    }
+
+    impl PartialEq for CyclicKey {
+        fn eq(&self, other: &Self) -> bool {
+            self.id == other.id
+        }
+    }
+    impl Eq for CyclicKey {}
+    impl PartialOrd for CyclicKey {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for CyclicKey {
+        fn cmp(&self, other: &Self) -> Ordering {
+            self.id.cmp(&other.id)
+        }
+    }
+
+    unsafe impl Trace for CyclicKey {
+        const MAY_CYCLE: bool = true;
+
+        fn is_acyclic(&self) -> bool {
+            self.back.is_acyclic()
+        }
+
+        fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+            self.back.trace(visitor)
+        }
+    }
+
+    #[test]
+    fn gc_static_properties() {
+        assert_send_sync::<GcMapM<u64, String>>();
+        assert_send_sync::<GcSetM<u64>>();
+        assert_send_sync::<GcWeakMapRef<u64, String, 512>>();
+        assert_send_sync::<GcWeakSetRef<u64, 512>>();
+        assert_send_sync::<GcNodeHandle<u64, String, 512>>();
+        assert_send_sync::<GcMap<i32, DynVal, 4>>();
+        assert_send_sync::<GcSet<CyclicKey, 4>>();
+
+        const {
+            assert!(!<GcMapM<u64, String> as Trace>::MAY_CYCLE);
+            assert!(!<GcSetM<u64> as Trace>::MAY_CYCLE);
+            assert!(<GcMap<i32, DynVal, 4> as Trace>::MAY_CYCLE);
+            assert!(<GcSet<CyclicKey, 4> as Trace>::MAY_CYCLE);
+            assert!(!<GcWeakMapRef<i32, DynVal, 4> as Trace>::MAY_CYCLE);
+            assert!(!<GcWeakSetRef<CyclicKey, 4> as Trace>::MAY_CYCLE);
+        }
+    }
+
+    #[test]
+    fn gc_crud_cow_set_ops_and_handles() {
+        type M = GcMap<i32, i32, 4>;
+        let mut m: M = (0..80).map(|i| (i, i)).collect();
+        m.invariant();
+        let snap = m.clone();
+        let weak = m.downgrade();
+        assert_eq!(m.strong_count(), 2);
+        assert_eq!(m.weak_count(), 1);
+        assert_eq!(weak.upgrade().as_ref(), Some(&snap));
+
+        for i in 0..40 {
+            m.insert_cow(i, i * 2);
+        }
+        for i in 40..60 {
+            assert_eq!(m.remove_cow(&i), Some(i));
+        }
+        for (_, v) in m.range_mut_cow(60..80) {
+            *v += 10;
+        }
+        m.invariant();
+        snap.invariant();
+        assert_eq!(snap.len(), 80);
+        assert_eq!(m.len(), 60);
+        assert_eq!(m.get(&10), Some(&20));
+        assert_eq!(m.get(&50), None);
+        assert_eq!(m.get(&70), Some(&80));
+
+        let other: M = (30..100).map(|i| (i, 1)).collect();
+        let u = m.union(&other, |_, v0, v1| Some(v0 + v1));
+        let inter = m.intersect(&other, |_, v0, v1| Some(v0 + v1));
+        let d = m.diff(&other, |_, _, _| None);
+        u.invariant();
+        inter.invariant();
+        d.invariant();
+
+        let root_id = u.root().unwrap().identity();
+        let kept = u.root().unwrap().keep();
+        assert_eq!(kept.view().identity(), root_id);
+        assert_eq!(M::from_root(Some(kept)), u);
+
+        drop(snap);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn gc_dynamic_acyclicity_tracking() {
+        type M = GcMap<i32, DynVal, 4>;
+        let live = StdArc::new(AtomicUsize::new(0));
+
+        let mut m = M::new();
+        assert!(m.is_acyclic());
+
+        for i in 0..40 {
+            m = m.insert(i, DynVal::Int(i)).0;
+            assert!(m.is_acyclic(), "persistent insert {} must stay acyclic", i);
+        }
+        for i in 40..80 {
+            m.insert_cow(i, DynVal::Int(i));
+            assert!(m.is_acyclic(), "cow insert {} must stay acyclic", i);
+        }
+        for i in 0..20 {
+            m.remove_cow(&i);
+            assert!(m.is_acyclic(), "cow remove {} must stay acyclic", i);
+        }
+        assert!(m.remove(&25).0.is_acyclic());
+
+        let cyc_val = DynVal::Cycle(Gc::new(GcMutex::new(None)), DropToken::new(&live));
+        let (m_cyc, _) = m.insert(100, cyc_val.clone());
+        assert!(!m_cyc.is_acyclic());
+        assert!(m.is_acyclic());
+        let (m_clean, _) = m_cyc.remove(&100);
+        assert!(m_clean.is_acyclic());
+
+        let mut m_cow_cyc = m.clone();
+        m_cow_cyc.insert_cow(100, cyc_val.clone());
+        assert!(!m_cow_cyc.is_acyclic());
+
+        // `get_mut_cow` and `range_mut_cow` hand out `&mut V`, so they must
+        // conservatively clear `ACYCLIC` along the mutated spine.
+        let mut m_mut = m.clone();
+        assert!(m_mut.is_acyclic());
+        *m_mut.get_mut_cow(&50).unwrap() = cyc_val.clone();
+        assert!(!m_mut.is_acyclic());
+
+        let mut m_iter = m.clone();
+        assert!(m_iter.is_acyclic());
+        for (&k, v) in m_iter.range_mut_cow(50..55) {
+            if k == 52 {
+                *v = cyc_val.clone();
+            }
+        }
+        assert!(!m_iter.is_acyclic());
+
+        drop((cyc_val, m_cyc, m_clean, m_cow_cyc, m_mut, m_iter, m));
+        trashpit::collect();
+        assert_eq!(live.load(AOrd::SeqCst), 0);
+    }
+
+    #[test]
+    fn gc_collects_value_cycles_in_deep_map() {
+        type M = GcMap<i32, DynVal, 4>;
+        let live = StdArc::new(AtomicUsize::new(0));
+
+        let weak = {
+            let slot = Gc::new(GcMutex::new(None));
+            let mut m = M::new();
+            for i in 0..60 {
+                m.insert_cow(i, DynVal::Int(i));
+            }
+            // Place cycles at the root/leaf/middle of a multi-level tree.
+            m.insert_cow(0, DynVal::Cycle(slot.clone(), DropToken::new(&live)));
+            m.insert_cow(30, DynVal::Cycle(slot.clone(), DropToken::new(&live)));
+            m.insert_cow(59, DynVal::Cycle(slot.clone(), DropToken::new(&live)));
+            *slot.lock() = Some(m.clone());
+            assert!(!m.is_acyclic());
+            m.downgrade()
+        };
+
+        assert!(live.load(AOrd::SeqCst) > 0);
+        trashpit::collect();
+        assert_eq!(live.load(AOrd::SeqCst), 0);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn gc_collects_cycle_installed_via_get_mut_cow_and_iter_mut_cow() {
+        type M = GcMap<i32, DynVal, 4>;
+        let live = StdArc::new(AtomicUsize::new(0));
+
+        // 1. Cycle installed into a previously-acyclic map via `get_mut_cow`.
+        let weak1 = {
+            let mut m: M = (0..40).map(|i| (i, DynVal::Int(i))).collect();
+            assert!(m.is_acyclic());
+            let slot = Gc::new(GcMutex::new(None));
+            *m.get_mut_cow(&17).unwrap() =
+                DynVal::Cycle(slot.clone(), DropToken::new(&live));
+            *slot.lock() = Some(m.clone());
+            m.downgrade()
+        };
+        assert!(live.load(AOrd::SeqCst) > 0);
+        trashpit::collect();
+        assert_eq!(live.load(AOrd::SeqCst), 0);
+        assert!(weak1.upgrade().is_none());
+
+        // 2. Cycle installed into a previously-acyclic map via `range_mut_cow`.
+        let weak2 = {
+            let mut m: M = (0..40).map(|i| (i, DynVal::Int(i))).collect();
+            assert!(m.is_acyclic());
+            let slot = Gc::new(GcMutex::new(None));
+            for (&k, v) in m.range_mut_cow(10..30) {
+                if k == 23 {
+                    *v = DynVal::Cycle(slot.clone(), DropToken::new(&live));
+                }
+            }
+            *slot.lock() = Some(m.clone());
+            m.downgrade()
+        };
+        assert!(live.load(AOrd::SeqCst) > 0);
+        trashpit::collect();
+        assert_eq!(live.load(AOrd::SeqCst), 0);
+        assert!(weak2.upgrade().is_none());
+    }
+
+    #[test]
+    fn gc_collects_key_cycles_in_set_including_min_max_keys() {
+        let live = StdArc::new(AtomicUsize::new(0));
+
+        let weak = {
+            let slot: Gc<GcMutex<Option<GcSet<CyclicKey, 4>>>> =
+                Gc::new(GcMutex::new(None));
+            let mut s: GcSet<CyclicKey, 4> = GcSet::new();
+            for i in 0..40 {
+                s.insert_cow(CyclicKey {
+                    id: i,
+                    back: slot.clone(),
+                    _token: DropToken::new(&live),
+                });
+            }
+            *slot.lock() = Some(s.clone());
+            assert!(!s.is_acyclic());
+            s.downgrade()
+        };
+
+        assert!(live.load(AOrd::SeqCst) > 0);
+        trashpit::collect();
+        assert_eq!(live.load(AOrd::SeqCst), 0);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn gc_collects_cycle_through_node_handle() {
+        #[derive(Clone)]
+        struct HandleVal(
+            Gc<GcMutex<Option<GcNodeHandle<i32, HandleVal, 4>>>>,
+            #[allow(dead_code)] DropToken,
+        );
+
+        unsafe impl Trace for HandleVal {
+            const MAY_CYCLE: bool = true;
+            fn is_acyclic(&self) -> bool {
+                self.0.is_acyclic()
+            }
+            fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+                self.0.trace(visitor)
+            }
+        }
+
+        let live = StdArc::new(AtomicUsize::new(0));
+        let weak = {
+            let slot = Gc::new(GcMutex::new(None));
+            let mut m: GcMap<i32, HandleVal, 4> = GcMap::new();
+            for i in 0..20 {
+                m.insert_cow(i, HandleVal(slot.clone(), DropToken::new(&live)));
+            }
+            *slot.lock() = Some(m.root().unwrap().keep());
+            m.downgrade()
+        };
+
+        assert!(live.load(AOrd::SeqCst) > 0);
+        trashpit::collect();
+        assert_eq!(live.load(AOrd::SeqCst), 0);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn gc_serde_roundtrip() {
+        let m: GcMapM<i32, i32> = (0..100).map(|i| (i, i * 5)).collect();
+        let json = serde_json::to_string(&m).unwrap();
+        let m2: GcMapM<i32, i32> = serde_json::from_str(&json).unwrap();
+        assert_eq!(m, m2);
+
+        let s: GcSetM<i32> = (0..100).collect();
+        let json = serde_json::to_string(&s).unwrap();
+        let s2: GcSetM<i32> = serde_json::from_str(&json).unwrap();
+        assert_eq!(s, s2);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn gc_rayon_par_iter() {
+        use rayon::prelude::*;
+        let m: GcMapM<i32, i32> = (0..1000).into_par_iter().map(|i| (i, i * 2)).collect();
+        assert_eq!(m.len(), 1000);
+        let sum: i32 = (&m).into_par_iter().map(|(_, &v)| v).sum();
+        assert_eq!(sum, (0..1000).map(|i| i * 2).sum::<i32>());
+
+        let s: GcSetM<i32> = (0..1000).into_par_iter().collect();
+        assert_eq!(s.len(), 1000);
+        let ssum: i32 = (&s).into_par_iter().copied().sum();
+        assert_eq!(ssum, (0..1000).sum::<i32>());
+    }
+
+    #[cfg(feature = "pool")]
+    #[test]
+    fn gc_pool_isolation_and_isomorphic_acyclic_to_cyclic_reuse() {
+        use crate::{
+            avl::Node,
+            chunk::Chunk,
+            map::Map as ArcMap,
+            ptr::{ArcMode, GcMode, RcMode},
+            rc::map::Map as RcMap,
+        };
+        use poolshark::IsoPoolable;
+
+        // All 6 (Node/Chunk x Arc/Rc/Gc) discriminants must be pairwise distinct.
+        let discs = [
+            <Node<u64, u64, ArcMode, 4> as IsoPoolable>::DISCRIMINANT,
+            <Node<u64, u64, RcMode, 4> as IsoPoolable>::DISCRIMINANT,
+            <Node<u64, u64, GcMode, 4> as IsoPoolable>::DISCRIMINANT,
+            <Chunk<u64, u64, ArcMode, 4> as IsoPoolable>::DISCRIMINANT,
+            <Chunk<u64, u64, RcMode, 4> as IsoPoolable>::DISCRIMINANT,
+            <Chunk<u64, u64, GcMode, 4> as IsoPoolable>::DISCRIMINANT,
+        ];
+        for i in 0..discs.len() {
+            assert!(discs[i].is_some());
+            for j in (i + 1)..discs.len() {
+                assert_ne!(discs[i], discs[j], "collision between {} and {}", i, j);
+            }
+        }
+
+        // Exact same (size, align) as (u64, u64) on 64-bit so IsoPoolable reuses
+        // GcBox allocations dropped from an acyclic GcMap<u64, u64, 4> inside a
+        // cyclic GcMap<u64, ThinCycle, 4>!
+        type ThinSlot = Gc<GcMutex<Option<(GcMap<usize, ThinCycle, 4>, DropToken)>>>;
+        #[derive(Clone)]
+        struct ThinCycle(ThinSlot);
+
+        unsafe impl Trace for ThinCycle {
+            const MAY_CYCLE: bool = true;
+            fn is_acyclic(&self) -> bool {
+                self.0.is_acyclic()
+            }
+            fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+                self.0.trace(visitor)
+            }
+        }
+
+        assert_eq!(
+            core::mem::size_of::<ThinCycle>(),
+            core::mem::size_of::<usize>()
+        );
+        assert_eq!(
+            <Node<usize, usize, GcMode, 4> as IsoPoolable>::DISCRIMINANT,
+            <Node<usize, ThinCycle, GcMode, 4> as IsoPoolable>::DISCRIMINANT,
+        );
+        assert_eq!(
+            <Chunk<usize, usize, GcMode, 4> as IsoPoolable>::DISCRIMINANT,
+            <Chunk<usize, ThinCycle, GcMode, 4> as IsoPoolable>::DISCRIMINANT,
+        );
+
+        let live = StdArc::new(AtomicUsize::new(0));
+        for round in 0..8usize {
+            // Populate the thread-local pools with acyclic Arc, Rc, and Gc maps.
+            let a: ArcMap<usize, usize, 4> = (0..40).map(|i| (i, i)).collect();
+            let r: RcMap<usize, usize, 4> = (0..40).map(|i| (i, i)).collect();
+            let g: GcMap<usize, usize, 4> = (0..40).map(|i| (i, i)).collect();
+            assert_eq!(a.len(), 40);
+            assert_eq!(r.len(), 40);
+            assert_eq!(g.len(), 40);
+            drop((a, r, g));
+
+            // Now build a cyclic GcMap that reuses the freshly pooled GcBox nodes
+            // and chunks (which came from an acyclic usize map!).
+            let weak = {
+                let slot = Gc::new(GcMutex::new(None));
+                let mut m: GcMap<usize, ThinCycle, 4> = GcMap::new();
+                for i in 0..40usize {
+                    m.insert_cow(i + round * 100, ThinCycle(slot.clone()));
+                }
+                assert!(!m.is_acyclic());
+                *slot.lock() = Some((m.clone(), DropToken::new(&live)));
+                m.downgrade()
+            };
+
+            trashpit::collect();
+            assert_eq!(live.load(AOrd::SeqCst), 0, "leaked on round {}", round);
+            assert!(weak.upgrade().is_none());
         }
     }
 }

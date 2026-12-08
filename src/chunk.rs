@@ -1,4 +1,7 @@
-use alloc::{sync::Arc, vec::Vec};
+#[cfg(feature = "gc")]
+use crate::ptr::GcMode;
+use crate::ptr::{PtrAlloc, PtrMode};
+use alloc::vec::Vec;
 use arrayvec::ArrayVec;
 use core::{
     borrow::Borrow,
@@ -13,8 +16,8 @@ use core::{
 use core::mem::ManuallyDrop;
 #[cfg(feature = "pool")]
 use poolshark::{
-    local::{insert_raw, take},
-    location_id, Discriminant, IsoPoolable, Poolable,
+    local::{insert_raw, try_take},
+    Discriminant, IsoPoolable, Poolable,
 };
 
 #[derive(PartialEq)]
@@ -47,12 +50,13 @@ pub(crate) enum UpdateChunk<
     K: Ord + Clone + Borrow<Q>,
     V: Clone,
     D,
+    P: PtrMode<K, V, SIZE>,
     const SIZE: usize,
 > {
     UpdateLeft(Vec<(Q, D)>),
     UpdateRight(Vec<(Q, D)>),
     Updated {
-        elts: Chunk<K, V, SIZE>,
+        elts: Chunk<K, V, P, SIZE>,
         update_left: Vec<(Q, D)>,
         update_right: Vec<(Q, D)>,
         overflow_right: Vec<(K, V)>,
@@ -64,12 +68,18 @@ pub(crate) enum UpdateChunk<
     },
 }
 
-pub(crate) enum Update<Q: Ord, K: Ord + Clone + Borrow<Q>, V: Clone, D, const SIZE: usize>
-{
+pub(crate) enum Update<
+    Q: Ord,
+    K: Ord + Clone + Borrow<Q>,
+    V: Clone,
+    D,
+    P: PtrMode<K, V, SIZE>,
+    const SIZE: usize,
+> {
     UpdateLeft(Q, D),
     UpdateRight(Q, D),
     Updated {
-        elts: Chunk<K, V, SIZE>,
+        elts: Chunk<K, V, P, SIZE>,
         overflow: Option<(K, V)>,
         previous: Option<V>,
     },
@@ -86,9 +96,30 @@ pub(crate) enum MutUpdate<Q: Ord, K: Ord + Clone + Borrow<Q>, V: Clone, D> {
 
 #[repr(C)]
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct ChunkInner<K, V, const SIZE: usize> {
+pub struct ChunkInner<K, V, const SIZE: usize> {
     keys: ArrayVec<K, SIZE>,
     vals: ArrayVec<V, SIZE>,
+}
+
+#[cfg(feature = "gc")]
+unsafe impl<K: trashpit::Trace, V: trashpit::Trace, const SIZE: usize> trashpit::Trace
+    for ChunkInner<K, V, SIZE>
+{
+    const MAY_CYCLE: bool = K::MAY_CYCLE || V::MAY_CYCLE;
+
+    #[inline]
+    fn is_acyclic(&self) -> bool {
+        !Self::MAY_CYCLE || (self.keys.is_acyclic() && self.vals.is_acyclic())
+    }
+
+    #[inline]
+    fn trace(&self, visitor: &mut trashpit::Visitor<'_>) -> trashpit::TraceResult {
+        if !Self::MAY_CYCLE {
+            return Ok(());
+        }
+        self.keys.trace(visitor)?;
+        self.vals.trace(visitor)
+    }
 }
 
 #[cfg(feature = "pool")]
@@ -108,46 +139,62 @@ impl<K, V, const SIZE: usize> ChunkInner<K, V, SIZE> {
 
 #[cfg(feature = "pool")]
 #[repr(transparent)]
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Chunk<K: Ord + Clone, V: Clone, const SIZE: usize>(
-    ManuallyDrop<Arc<ChunkInner<K, V, SIZE>>>,
-);
+pub(crate) struct Chunk<
+    K: Ord + Clone,
+    V: Clone,
+    P: PtrMode<K, V, SIZE>,
+    const SIZE: usize,
+>(ManuallyDrop<P::ChunkPtr>);
 
 #[cfg(feature = "pool")]
-impl<K: Ord + Clone, V: Clone, const SIZE: usize> Poolable for Chunk<K, V, SIZE> {
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Clone
+    for Chunk<K, V, P, SIZE>
+{
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(ManuallyDrop::new((*self.0).clone()))
+    }
+}
+
+#[cfg(feature = "pool")]
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Poolable
+    for Chunk<K, V, P, SIZE>
+{
     fn capacity(&self) -> usize {
         1
     }
 
     fn empty() -> Self {
-        Self(ManuallyDrop::new(Arc::new(ChunkInner::new())))
+        unreachable!()
     }
 
     fn really_dropped(&mut self) -> bool {
-        Arc::get_mut(&mut self.0).is_some()
+        unreachable!()
     }
 
     fn reset(&mut self) {
-        Arc::get_mut(&mut self.0).unwrap().reset()
+        unreachable!()
     }
 }
 
 #[cfg(feature = "pool")]
-unsafe impl<K: Ord + Clone, V: Clone, const SIZE: usize> IsoPoolable
-    for Chunk<K, V, SIZE>
+unsafe impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize>
+    IsoPoolable for Chunk<K, V, P, SIZE>
 {
     const DISCRIMINANT: Option<Discriminant> =
-        Discriminant::new_p2_size::<K, V, SIZE>(location_id!());
+        Discriminant::new_p2_size::<K, V, SIZE>(P::CHUNK_POOL_LOC);
 }
 
 #[cfg(feature = "pool")]
-impl<K: Ord + Clone, V: Clone, const SIZE: usize> Drop for Chunk<K, V, SIZE> {
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Drop
+    for Chunk<K, V, P, SIZE>
+{
     fn drop(&mut self) {
         // an ordinary local: if `reset` unwinds, this drops what it did not reach
-        let mut arc = unsafe { ManuallyDrop::take(&mut self.0) };
-        if let Some(inner) = Arc::get_mut(&mut arc) {
+        let mut ptr = unsafe { ManuallyDrop::take(&mut self.0) };
+        if let Some(inner) = P::chunk_get_mut(&mut ptr) {
             inner.reset();
-            if let Some(mut t) = unsafe { insert_raw(Self(ManuallyDrop::new(arc))) } {
+            if let Some(mut t) = unsafe { insert_raw(Self(ManuallyDrop::new(ptr))) } {
                 unsafe { ManuallyDrop::drop(&mut t.0) };
                 mem::forget(t); // don't call ourselves recursively
             }
@@ -157,12 +204,82 @@ impl<K: Ord + Clone, V: Clone, const SIZE: usize> Drop for Chunk<K, V, SIZE> {
 
 #[cfg(not(feature = "pool"))]
 #[repr(transparent)]
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Chunk<K: Ord + Clone, V: Clone, const SIZE: usize>(
-    Arc<ChunkInner<K, V, SIZE>>,
-);
+pub(crate) struct Chunk<
+    K: Ord + Clone,
+    V: Clone,
+    P: PtrMode<K, V, SIZE>,
+    const SIZE: usize,
+>(P::ChunkPtr);
 
-impl<K: Ord + Clone, V: Clone, const SIZE: usize> Deref for Chunk<K, V, SIZE> {
+#[cfg(not(feature = "pool"))]
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Clone
+    for Chunk<K, V, P, SIZE>
+{
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+#[cfg(feature = "gc")]
+unsafe impl<K, V, const SIZE: usize> trashpit::Trace for Chunk<K, V, GcMode, SIZE>
+where
+    K: Ord + Clone + trashpit::Trace + 'static,
+    V: Clone + trashpit::Trace + 'static,
+{
+    const MAY_CYCLE: bool = K::MAY_CYCLE || V::MAY_CYCLE;
+
+    #[inline]
+    fn is_acyclic(&self) -> bool {
+        self.0.is_acyclic()
+    }
+
+    #[inline]
+    fn trace(&self, visitor: &mut trashpit::Visitor<'_>) -> trashpit::TraceResult {
+        self.0.trace(visitor)
+    }
+}
+
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> PartialEq
+    for Chunk<K, V, P, SIZE>
+where
+    V: PartialEq,
+{
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Eq
+    for Chunk<K, V, P, SIZE>
+where
+    V: Eq,
+{
+}
+
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> PartialOrd
+    for Chunk<K, V, P, SIZE>
+where
+    V: PartialOrd,
+{
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        (**self).partial_cmp(&**other)
+    }
+}
+
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Ord
+    for Chunk<K, V, P, SIZE>
+where
+    V: Ord,
+{
+    fn cmp(&self, other: &Self) -> Ordering {
+        (**self).cmp(&**other)
+    }
+}
+
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Deref
+    for Chunk<K, V, P, SIZE>
+{
     type Target = ChunkInner<K, V, SIZE>;
 
     fn deref(&self) -> &Self::Target {
@@ -170,7 +287,8 @@ impl<K: Ord + Clone, V: Clone, const SIZE: usize> Deref for Chunk<K, V, SIZE> {
     }
 }
 
-impl<K: Ord + Clone, V: Clone, const SIZE: usize> Debug for Chunk<K, V, SIZE>
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Debug
+    for Chunk<K, V, P, SIZE>
 where
     K: Debug,
     V: Debug,
@@ -180,45 +298,50 @@ where
     }
 }
 
-impl<K: Ord + Clone, V: Clone, const SIZE: usize> Chunk<K, V, SIZE>
-where
-    K: Ord + Clone,
-    V: Clone,
+impl<K: Ord + Clone, V: Clone, P: PtrAlloc<K, V, SIZE>, const SIZE: usize>
+    Chunk<K, V, P, SIZE>
 {
     pub(crate) fn singleton(k: K, v: V) -> Self {
+        let acyclic = P::kv_is_acyclic(&k, &v);
         let mut t = Self::empty();
-        let inner = Arc::get_mut(&mut t.0).unwrap();
+        let inner = P::chunk_get_mut(&mut t.0).unwrap();
         inner.keys.push(k);
         inner.vals.push(v);
+        if acyclic {
+            unsafe { P::chunk_set_acyclic(&mut t.0, true) };
+        }
         t
     }
 
     #[cfg(feature = "pool")]
     fn make_mut<'a>(&'a mut self) -> &'a mut ChunkInner<K, V, SIZE> {
-        match Arc::get_mut(&mut *self.0).map(|i| i as *mut _) {
+        match P::chunk_get_mut(&mut *self.0).map(|i| i as *mut _) {
             Some(i) => unsafe { &mut *i },
             None => {
                 let mut ni = Self::empty();
-                *Arc::get_mut(&mut *ni.0).unwrap() = (**self.0).clone();
+                *P::chunk_get_mut(&mut *ni.0).unwrap() = (**self.0).clone();
                 *self = ni;
-                Arc::get_mut(&mut *self.0).unwrap()
+                P::chunk_get_mut(&mut *self.0).unwrap()
             }
         }
     }
 
     #[cfg(not(feature = "pool"))]
     fn make_mut<'a>(&'a mut self) -> &'a mut ChunkInner<K, V, SIZE> {
-        Arc::make_mut(&mut self.0)
+        P::chunk_make_mut(&mut self.0)
     }
 
     #[cfg(feature = "pool")]
     pub(crate) fn empty() -> Self {
-        take()
+        let mut t: Self = try_take::<Self>()
+            .unwrap_or_else(|| Self(ManuallyDrop::new(P::new_chunk(ChunkInner::new()))));
+        unsafe { P::chunk_set_acyclic(&mut t.0, true) };
+        t
     }
 
     #[cfg(not(feature = "pool"))]
     pub(crate) fn empty() -> Self {
-        Self(Arc::new(ChunkInner {
+        Self(P::new_chunk(ChunkInner {
             keys: ArrayVec::new(),
             vals: ArrayVec::new(),
         }))
@@ -231,14 +354,19 @@ where
         F: FnMut(Q, D, Option<(&K, &V)>) -> Option<(K, V)>,
     {
         let mut t = Chunk::empty();
-        let inner = Arc::get_mut(&mut t.0).unwrap();
+        let inner = P::chunk_get_mut(&mut t.0).unwrap();
         for (k, v) in chunk.into_iter().filter_map(|(q, d)| f(q, d, None)) {
             inner.keys.push(k);
             inner.vals.push(v);
         }
+        P::chunk_refresh_acyclic(&mut t.0);
         t
     }
+}
 
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize>
+    Chunk<K, V, P, SIZE>
+{
     pub(crate) fn get_local<Q: ?Sized + Ord>(&self, k: &Q) -> Option<usize>
     where
         K: Borrow<Q>,
@@ -285,14 +413,18 @@ where
             loc => loc,
         }
     }
+}
 
+impl<K: Ord + Clone, V: Clone, P: PtrAlloc<K, V, SIZE>, const SIZE: usize>
+    Chunk<K, V, P, SIZE>
+{
     // invariant: chunk is sorted and deduped
     pub(crate) fn update_chunk<Q, D, F>(
         &self,
         chunk: Vec<(Q, D)>,
         leaf: bool,
         f: &mut F,
-    ) -> UpdateChunk<Q, K, V, D, SIZE>
+    ) -> UpdateChunk<Q, K, V, D, P, SIZE>
     where
         Q: Ord,
         K: Borrow<Q>,
@@ -310,7 +442,7 @@ where
             let iter = chunk.into_iter().filter_map(|(q, d)| f(q, d, None));
             let mut overflow_right = Vec::new();
             let mut elts = Chunk::empty();
-            let inner = Arc::get_mut(&mut elts.0).unwrap();
+            let inner = P::chunk_get_mut(&mut elts.0).unwrap();
             if in_right {
                 inner.clone_from(self);
                 for (k, v) in iter {
@@ -339,6 +471,7 @@ where
                     }
                 }
             }
+            P::chunk_refresh_acyclic(&mut elts.0);
             UpdateChunk::Updated {
                 elts,
                 update_left: Vec::new(),
@@ -347,8 +480,8 @@ where
             }
         } else {
             #[inline(always)]
-            fn copy_up_to<K, V, const SIZE: usize>(
-                t: &Chunk<K, V, SIZE>,
+            fn copy_up_to<K, V, P, const SIZE: usize>(
+                t: &Chunk<K, V, P, SIZE>,
                 elts: &mut ChunkInner<K, V, SIZE>,
                 overflow_right: &mut Vec<(K, V)>,
                 m: &mut usize,
@@ -356,6 +489,7 @@ where
             ) where
                 K: Ord + Clone,
                 V: Clone,
+                P: PtrMode<K, V, SIZE>,
             {
                 let n = min(i.saturating_sub(*m), SIZE.saturating_sub(elts.keys.len()));
                 if n > 0 {
@@ -380,7 +514,7 @@ where
             let mut overflow_right = Vec::new();
             let mut m = 0;
             let mut elts = Chunk::empty();
-            let inner = Arc::get_mut(&mut elts.0).unwrap();
+            let inner = P::chunk_get_mut(&mut elts.0).unwrap();
             let mut chunk = chunk.into_iter();
             loop {
                 if m == self.len() && inner.keys.len() == 0 {
@@ -456,6 +590,7 @@ where
             }
             if elts.len() > 0 {
                 assert_eq!(not_done.len(), 0);
+                P::chunk_refresh_acyclic(&mut elts.0);
                 UpdateChunk::Updated {
                     elts,
                     update_left,
@@ -479,7 +614,7 @@ where
         d: D,
         leaf: bool,
         f: &mut F,
-    ) -> Update<Q, K, V, D, SIZE>
+    ) -> Update<Q, K, V, D, P, SIZE>
     where
         Q: Ord,
         K: Borrow<Q>,
@@ -488,7 +623,7 @@ where
         match self.slot(&q, leaf) {
             Loc::Here(i) => {
                 let mut elts = Chunk::empty();
-                let inner = Arc::get_mut(&mut elts.0).unwrap();
+                let inner = P::chunk_get_mut(&mut elts.0).unwrap();
                 inner.keys.extend(self.keys[0..i].iter().cloned());
                 inner.vals.extend(self.vals[0..i].iter().cloned());
                 if let Some((k, v)) = f(q, d, Some((&self.keys[i], &self.vals[i]))) {
@@ -503,6 +638,7 @@ where
                         .vals
                         .extend(self.vals[i + 1..self.len()].iter().cloned());
                 }
+                P::chunk_refresh_acyclic(&mut elts.0);
                 Update::Updated {
                     elts,
                     overflow: None,
@@ -522,7 +658,7 @@ where
                 },
                 Some((k, v)) => {
                     let mut elts = Chunk::empty();
-                    let inner = Arc::get_mut(&mut elts.0).unwrap();
+                    let inner = P::chunk_get_mut(&mut elts.0).unwrap();
                     let fits = min(self.len(), SIZE - 1);
                     inner.keys.extend(self.keys[0..i].iter().cloned());
                     inner.vals.extend(self.vals[0..i].iter().cloned());
@@ -530,6 +666,7 @@ where
                     inner.vals.push(v);
                     inner.keys.extend(self.keys[i..fits].iter().cloned());
                     inner.vals.extend(self.vals[i..fits].iter().cloned());
+                    P::chunk_refresh_acyclic(&mut elts.0);
                     Update::Updated {
                         elts,
                         overflow: self.keys[fits..]
@@ -560,19 +697,30 @@ where
         match self.slot(&q, leaf) {
             Loc::Here(i) => match f(q, d, Some((&self.keys[i], &self.vals[i]))) {
                 Some((k, v)) => {
+                    let was = P::chunk_is_acyclic(&self.0);
+                    let kv_ok = was && P::kv_is_acyclic(&k, &v);
                     let inner = self.make_mut();
                     inner.keys[i] = k;
+                    let prev = mem::replace(&mut inner.vals[i], v);
+                    if kv_ok {
+                        unsafe { P::chunk_set_acyclic(&mut self.0, true) };
+                    }
                     MutUpdate::Updated {
                         overflow: None,
-                        previous: Some(mem::replace(&mut inner.vals[i], v)),
+                        previous: Some(prev),
                     }
                 }
                 None => {
+                    let was = P::chunk_is_acyclic(&self.0);
                     let inner = self.make_mut();
                     inner.keys.remove(i);
+                    let prev = inner.vals.remove(i);
+                    if was {
+                        unsafe { P::chunk_set_acyclic(&mut self.0, true) };
+                    }
                     MutUpdate::Updated {
                         overflow: None,
-                        previous: Some(inner.vals.remove(i)),
+                        previous: Some(prev),
                     }
                 }
             },
@@ -582,6 +730,8 @@ where
                     previous: None,
                 },
                 Some((k, v)) => {
+                    let was = P::chunk_is_acyclic(&self.0);
+                    let kv_ok = was && P::kv_is_acyclic(&k, &v);
                     let inner = self.make_mut();
                     let overflow = if inner.keys.len() == SIZE {
                         let (ok, ov) =
@@ -594,6 +744,9 @@ where
                         inner.vals.insert(i, v);
                         None
                     };
+                    if kv_ok {
+                        unsafe { P::chunk_set_acyclic(&mut self.0, true) };
+                    }
                     MutUpdate::Updated {
                         overflow,
                         previous: None,
@@ -610,8 +763,8 @@ where
     }
 
     pub(crate) fn intersect<F>(
-        c0: &Chunk<K, V, SIZE>,
-        c1: &Chunk<K, V, SIZE>,
+        c0: &Chunk<K, V, P, SIZE>,
+        c1: &Chunk<K, V, P, SIZE>,
         r: &mut Vec<(K, V)>,
         f: &mut F,
     ) where
@@ -628,36 +781,46 @@ where
     }
 
     pub(crate) fn remove_elt_at(&self, i: usize) -> Self {
-        let mut elts = Chunk::empty();
-        let t = Arc::get_mut(&mut elts.0).unwrap();
         if i >= self.keys.len() {
             panic!("remove_elt_at: out of bounds")
-        } else if self.len() == 1 {
-            elts
-        } else if i == 0 {
+        }
+        let mut elts = Chunk::empty();
+        if self.len() == 1 {
+            return elts;
+        }
+        let was = P::chunk_is_acyclic(&self.0);
+        let t = P::chunk_get_mut(&mut elts.0).unwrap();
+        if i == 0 {
             t.keys.extend(self.keys[1..self.len()].iter().cloned());
             t.vals.extend(self.vals[1..self.len()].iter().cloned());
-            elts
         } else if i == self.keys.len() - 1 {
             t.keys.extend(self.keys[0..self.len() - 1].iter().cloned());
             t.vals.extend(self.vals[0..self.len() - 1].iter().cloned());
-            elts
         } else {
             t.keys.extend(self.keys[0..i].iter().cloned());
             t.keys.extend(self.keys[i + 1..self.len()].iter().cloned());
             t.vals.extend(self.vals[0..i].iter().cloned());
             t.vals.extend(self.vals[i + 1..self.len()].iter().cloned());
-            elts
         }
+        if was {
+            unsafe { P::chunk_set_acyclic(&mut elts.0, true) };
+        } else {
+            P::chunk_refresh_acyclic(&mut elts.0);
+        }
+        elts
     }
 
     pub(crate) fn remove_elt_at_mut(&mut self, i: usize) -> (K, V) {
         if i >= self.len() {
             panic!("remove_elt_at_mut: out of bounds")
         } else {
+            let was = P::chunk_is_acyclic(&self.0);
             let inner = self.make_mut();
             let k = inner.keys.remove(i);
             let v = inner.vals.remove(i);
+            if was {
+                unsafe { P::chunk_set_acyclic(&mut self.0, true) };
+            }
             (k, v)
         }
     }
@@ -671,9 +834,26 @@ where
                 inner.vals.push(v);
             }
         }
+        P::chunk_refresh_acyclic(&mut elts.0);
         elts
     }
 
+    pub(crate) fn range_mut_cow(
+        &mut self,
+        range: Range<usize>,
+    ) -> iter::Zip<slice::Iter<'_, K>, slice::IterMut<'_, V>> {
+        let inner = self.make_mut();
+        inner.keys[range.clone()].iter().zip(&mut inner.vals[range])
+    }
+
+    pub(crate) fn val_mut(&mut self, i: usize) -> &mut V {
+        &mut self.make_mut().vals[i]
+    }
+}
+
+impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize>
+    Chunk<K, V, P, SIZE>
+{
     pub(crate) fn min_max_key(&self) -> Option<(K, K)> {
         if self.len() == 0 {
             None
@@ -718,20 +898,8 @@ where
         self.keys[range.clone()].iter().zip(&self.vals[range])
     }
 
-    pub(crate) fn range_mut_cow(
-        &mut self,
-        range: Range<usize>,
-    ) -> iter::Zip<slice::Iter<'_, K>, slice::IterMut<'_, V>> {
-        let inner = self.make_mut();
-        inner.keys[range.clone()].iter().zip(&mut inner.vals[range])
-    }
-
     pub(crate) fn val(&self, i: usize) -> &V {
         &self.vals[i]
-    }
-
-    pub(crate) fn val_mut(&mut self, i: usize) -> &mut V {
-        &mut self.make_mut().vals[i]
     }
 
     pub(crate) fn kv(&self, i: usize) -> (&K, &V) {
@@ -745,7 +913,9 @@ where
     }
 }
 
-impl<K: Ord + Clone, V: Clone, const SIZE: usize> IntoIterator for Chunk<K, V, SIZE> {
+impl<K: Ord + Clone, V: Clone, P: PtrAlloc<K, V, SIZE>, const SIZE: usize> IntoIterator
+    for Chunk<K, V, P, SIZE>
+{
     type Item = (K, V);
     type IntoIter = iter::Zip<arrayvec::IntoIter<K, SIZE>, arrayvec::IntoIter<V, SIZE>>;
     fn into_iter(mut self) -> Self::IntoIter {
@@ -760,8 +930,8 @@ impl<K: Ord + Clone, V: Clone, const SIZE: usize> IntoIterator for Chunk<K, V, S
     }
 }
 
-impl<'a, K: Ord + Clone, V: Clone, const SIZE: usize> IntoIterator
-    for &'a Chunk<K, V, SIZE>
+impl<'a, K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> IntoIterator
+    for &'a Chunk<K, V, P, SIZE>
 {
     type Item = (&'a K, &'a V);
     type IntoIter = iter::Zip<slice::Iter<'a, K>, slice::Iter<'a, V>>;
