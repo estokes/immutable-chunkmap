@@ -347,12 +347,21 @@ where
         WeakChunkSetRef(self.0.downgrade())
     }
 
-    /// Return the number of strong references to this set (see Arc)
+    /// Return the number of strong references to this set (0 if empty;
+    /// equivalent to `Arc::strong_count` / `Rc::strong_count` /
+    /// `trashpit::Gc::strong_count` on the root node).
     pub fn strong_count(&self) -> usize {
         self.0.strong_count()
     }
 
-    /// Return the number of weak references to this set (see Arc)
+    /// Return the number of weak references to this set (0 if empty).
+    ///
+    /// In `Arc` and `Rc` modes this is the exact number of live
+    /// [`WeakChunkSetRef`] handles (equivalent to `Arc::weak_count` /
+    /// `Rc::weak_count`). In `gc` mode (`trashpit::Gc::weak_count`), this is an
+    /// upper bound that also includes internal cycle-collector pins: a set
+    /// recently dropped while shared may report a non-zero weak count with no
+    /// `WeakChunkSetRef` alive until `trashpit::collect()` runs.
     pub fn weak_count(&self) -> usize {
         self.0.weak_count()
     }

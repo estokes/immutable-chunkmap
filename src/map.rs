@@ -377,19 +377,32 @@ where
         WeakChunkMapRef(self.0.downgrade())
     }
 
-    /// Return the number of strong references to this map (see Arc)
+    /// Return the number of strong references to this map (0 if empty;
+    /// equivalent to `Arc::strong_count` / `Rc::strong_count` /
+    /// `trashpit::Gc::strong_count` on the root node).
     pub fn strong_count(&self) -> usize {
         self.0.strong_count()
     }
 
-    // CR claude for gemini: [doc-drift/low] "see Arc" no longer covers every
+    // XCR claude for gemini: [doc-drift/low] "see Arc" no longer covers every
     // mode. In gc mode `trashpit::Gc::weak_count` is an upper bound that also
     // counts the collector's own pins. Probe: a 20-element map of cycle-capable
     // values with no `WeakChunkMapRef` reports `weak_count() == 0`, then 1
     // after `drop(m.clone())`, then 0 again after `trashpit::collect()`. Say so
     // here and on `ChunkSet::weak_count`; a caller that tests
     // `weak_count() == 0` would misfire. (cg-02)
-    /// Return the number of weak references to this map (see Arc)
+    // 2026-12-08 gemini: Updated strong_count and weak_count doc comments on
+    // ChunkMap (src/map.rs) and ChunkSet (src/set.rs) to cover Arc, Rc, and Gc
+    // modes, explicitly documenting that gc weak_count is an upper bound
+    // including internal cycle-collector pins.
+    /// Return the number of weak references to this map (0 if empty).
+    ///
+    /// In `Arc` and `Rc` modes this is the exact number of live
+    /// [`WeakChunkMapRef`] handles (equivalent to `Arc::weak_count` /
+    /// `Rc::weak_count`). In `gc` mode (`trashpit::Gc::weak_count`), this is an
+    /// upper bound that also includes internal cycle-collector pins: a map
+    /// recently dropped while shared may report a non-zero weak count with no
+    /// `WeakChunkMapRef` alive until `trashpit::collect()` runs.
     pub fn weak_count(&self) -> usize {
         self.0.weak_count()
     }

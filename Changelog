@@ -1,3 +1,23 @@
+2.2.0 (unreleased)
+
+* parameterized the tree over a sealed storage-pointer abstraction
+  (`ptr::{PtrMode, PtrAlloc, SharedPtr, SharedPtrAlloc}`), exposing
+  generic `map::ChunkMap` / `set::ChunkSet` (and a pointer-mode
+  parameter on `avl::{NodeRef, NodeHandle, Iter, IterMut}`) while
+  keeping `map::*` and `set::*` as `Arc`-backed type aliases
+
+* added single-threaded `rc::{map, set}` (`no_std`, backed by
+  `alloc::rc::Rc`)
+
+* added cycle-collected `gc::{map, set}` behind the optional `gc`
+  feature (backed by `trashpit::Gc`), implementing `trashpit::Trace`
+  with dynamic `ACYCLIC` fast-path tracking across persistent, COW,
+  and pooled operations, plus `refresh_acyclic(&mut self)` to restore
+  the fast path after batches of `&mut V` edits
+
+* documented `weak_count` in `gc` mode as an upper bound that includes
+  internal collector pins
+
 2.1.8
 
 * with `pool`, the deferred-drop queue could cause use-after-free in

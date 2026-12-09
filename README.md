@@ -40,5 +40,15 @@ actual insert_many call instead of mutable COW operations if it's
 faster in your application, which as you can see, depends on the size
 of the map.
 
+# Pointer Modes
+
+The underlying tree is parameterized over a sealed pointer mode (`ptr::PtrMode`)
+exposed through `map::ChunkMap` and `set::ChunkSet`, with convenience namespaces
+for each mode:
+
+* `map` / `set` (`Arc`): thread-safe, `no_std`, default aliases (`Map`, `MapS`, `MapM`, `MapL`, `Set`, ...).
+* `rc::map` / `rc::set` (`Rc`): single-threaded, `no_std`, avoids atomic reference counts.
+* `gc::map` / `gc::set` (`trashpit::Gc`, behind the `gc` feature): cycle-collected maps and sets implementing `trashpit::Trace`, tracking dynamic acyclicity so acyclic values stay on the lock-free clone/drop fast path, with `refresh_acyclic(&mut self)` to recover the flag after batches of `&mut V` edits.
+
 # License
 This project is dual licensed under the MIT or the Apache 2 at your discretion.

@@ -2984,6 +2984,15 @@ mod gc_tests {
         ),
     }
 
+    impl core::fmt::Debug for DynVal {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self {
+                DynVal::Int(i) => write!(f, "Int({})", i),
+                DynVal::Cycle(_, _) => write!(f, "Cycle"),
+            }
+        }
+    }
+
     unsafe impl Trace for DynVal {
         const MAY_CYCLE: bool = true;
 
@@ -3155,6 +3164,126 @@ mod gc_tests {
         drop((cyc_val, m_cyc, m_clean, m_cow_cyc, m_mut, m_iter, m));
         trashpit::collect();
         assert_eq!(live.load(AOrd::SeqCst), 0);
+    }
+
+    #[test]
+    fn gc_get_mut_cow_miss_and_in_place_cow_restore_acyclic() {
+        type M = GcMap<i32, DynVal, 4>;
+        let live = StdArc::new(AtomicUsize::new(0));
+        let slot = Gc::new(GcMutex::new(None));
+
+        let mut m: M = (0..200).map(|i| (i, DynVal::Int(i))).collect();
+        assert!(m.is_acyclic());
+
+        // `get_mut_cow` miss preserves ACYCLIC on both unique and shared maps.
+        assert!(m.get_mut_cow(&9999).is_none());
+        assert!(m.is_acyclic());
+        let snap = m.clone();
+        assert!(m.get_mut_cow(&-1).is_none());
+        assert!(m.is_acyclic());
+        assert!(snap.is_acyclic());
+        drop(snap);
+
+        // Acyclic edit via `get_mut_cow` clears ACYCLIC, then in-place
+        // `insert_cow` or `remove_cow` touching that chunk restores it.
+        *m.get_mut_cow(&42).unwrap() = DynVal::Int(420);
+        assert!(!m.is_acyclic());
+        m.insert_cow(42, DynVal::Int(421));
+        assert!(m.is_acyclic());
+        m.invariant();
+
+        *m.get_mut_cow(&100).unwrap() = DynVal::Int(1000);
+        assert!(!m.is_acyclic());
+        assert!(m.remove_cow(&100).is_some());
+        assert!(m.is_acyclic());
+        m.invariant();
+
+        // Replacing or removing a genuinely cyclic value in-place restores ACYCLIC.
+        m.insert_cow(50, DynVal::Cycle(slot.clone(), DropToken::new(&live)));
+        assert!(!m.is_acyclic());
+        m.insert_cow(50, DynVal::Int(50));
+        assert!(m.is_acyclic());
+        m.invariant();
+
+        m.insert_cow(50, DynVal::Cycle(slot.clone(), DropToken::new(&live)));
+        assert!(!m.is_acyclic());
+        assert!(m.remove_cow(&50).is_some());
+        assert!(m.is_acyclic());
+        m.invariant();
+
+        drop((m, slot));
+        trashpit::collect();
+        assert_eq!(live.load(AOrd::SeqCst), 0);
+    }
+
+    #[test]
+    fn gc_refresh_acyclic_recovers_after_mut_edits_and_respects_cycles_and_sharing() {
+        type M = GcMap<i32, DynVal, 4>;
+        let live = StdArc::new(AtomicUsize::new(0));
+
+        let mut m: M = (0..200).map(|i| (i, DynVal::Int(i))).collect();
+        assert!(m.is_acyclic());
+
+        // After `get_mut_cow` storing an acyclic value, `refresh_acyclic` restores the flag.
+        *m.get_mut_cow(&17).unwrap() = DynVal::Int(170);
+        assert!(!m.is_acyclic());
+        m.refresh_acyclic();
+        assert!(m.is_acyclic());
+        m.invariant();
+
+        // After `iter_mut_cow` with no writes, `refresh_acyclic` restores the flag.
+        for _ in m.iter_mut_cow() {}
+        assert!(!m.is_acyclic());
+        m.refresh_acyclic();
+        assert!(m.is_acyclic());
+        m.invariant();
+
+        // After `range_mut_cow` with acyclic writes, `refresh_acyclic` restores the flag.
+        for (_, v) in m.range_mut_cow(50..120) {
+            *v = DynVal::Int(999);
+        }
+        assert!(!m.is_acyclic());
+        m.refresh_acyclic();
+        assert!(m.is_acyclic());
+        m.invariant();
+
+        // Shared unflagged map: `refresh_acyclic` must not clone shared nodes,
+        // and must recover once the clone is dropped (even with a dirty-buffer pin).
+        *m.get_mut_cow(&77).unwrap() = DynVal::Int(770);
+        assert!(!m.is_acyclic());
+        let snap = m.clone();
+        let root_id = m.root().unwrap().identity();
+        m.refresh_acyclic();
+        assert_eq!(m.root().unwrap().identity(), root_id);
+        assert!(!m.is_acyclic());
+        drop(snap);
+        m.refresh_acyclic();
+        assert!(m.is_acyclic());
+        m.invariant();
+
+        // Genuinely cyclic value: `refresh_acyclic` must keep ACYCLIC false and
+        // allow full cycle collection.
+        let weak = {
+            let slot = Gc::new(GcMutex::new(None));
+            *m.get_mut_cow(&88).unwrap() =
+                DynVal::Cycle(slot.clone(), DropToken::new(&live));
+            m.refresh_acyclic();
+            assert!(!m.is_acyclic());
+            m.invariant();
+            *slot.lock() = Some(m.clone());
+            let w = m.downgrade();
+            drop(m);
+            w
+        };
+        assert!(live.load(AOrd::SeqCst) > 0);
+        trashpit::collect();
+        assert_eq!(live.load(AOrd::SeqCst), 0);
+        assert!(weak.upgrade().is_none());
+
+        // Set `refresh_acyclic` smoke test.
+        let mut s: GcSet<i32, 8> = (0..32).collect();
+        s.refresh_acyclic();
+        assert!(s.is_acyclic());
     }
 
     #[test]
@@ -3625,7 +3754,7 @@ mod gc_tests {
                 let a = rng.gen_range(0..MAPS);
                 let b = rng.gen_range(0..MAPS);
                 let k = rng.gen_range(0..KEYS);
-                match rng.gen_range(0..19) {
+                match rng.gen_range(0..20) {
                     0 => {
                         let v = rval(&mut rng, &mut next_id, &slots, &live);
                         let prev = models[a].insert(k, v.id());
@@ -3746,6 +3875,9 @@ mod gc_tests {
                     16 | 17 => {
                         maps[b] = maps[a].clone();
                         models[b] = models[a].clone();
+                    }
+                    18 => {
+                        maps[a].refresh_acyclic();
                     }
                     _ => {
                         if rng.gen() {

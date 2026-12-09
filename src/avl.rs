@@ -2,7 +2,7 @@
 use crate::ptr::GcMode;
 use crate::{
     chunk::{Chunk, Loc, MutUpdate, Update, UpdateChunk},
-    ptr::{AcyclicGuardToken, PtrAlloc, PtrMode},
+    ptr::{AcyclicGuardToken, PtrAlloc, PtrMode, SharedPtr, SharedPtrAlloc},
 };
 use alloc::vec::Vec;
 use arrayvec::ArrayVec;
@@ -236,9 +236,9 @@ impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Drop
         // an ordinary local: if `reset` unwinds, this drops what it did not reach
         let mut ptr = unsafe { ManuallyDrop::take(&mut self.0) };
         let empty = {
-            if let Some((inner, guard)) = unsafe { P::node_get_mut_acyclic(&mut ptr) } {
+            if let Some((inner, guard)) = ptr.ptr_get_mut_acyclic() {
                 unsafe { inner.reset() };
-                guard.keep_acyclic();
+                unsafe { guard.keep_acyclic() };
                 true
             } else {
                 false
@@ -285,7 +285,7 @@ impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize>
     Node<K, V, P, SIZE>
 {
     fn downgrade(&self) -> WeakNode<K, V, P, SIZE> {
-        WeakNode(P::node_downgrade(&self.0))
+        WeakNode(self.0.ptr_downgrade())
     }
 
     #[cfg(feature = "pool")]
@@ -300,7 +300,22 @@ impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize>
 
     #[inline]
     fn refresh_acyclic(&mut self) {
-        P::node_refresh_acyclic(&mut self.0);
+        self.0.ptr_refresh_acyclic();
+    }
+
+    #[cfg(feature = "gc")]
+    fn refresh_acyclic_deep(&mut self) {
+        if self.0.ptr_is_acyclic() {
+            return;
+        }
+        if let Some(inner) = self.0.ptr_get_mut() {
+            inner.left.refresh_acyclic();
+            inner.right.refresh_acyclic();
+            if !inner.elts().is_acyclic_fast() {
+                inner.elts_mut().refresh_acyclic();
+            }
+            self.0.ptr_refresh_acyclic();
+        }
     }
 }
 
@@ -316,7 +331,7 @@ impl<K: Ord + Clone, V: Clone, P: PtrAlloc<K, V, SIZE>, const SIZE: usize>
                 right: Tree::Empty,
                 height_and_size: 0,
             };
-            Node(ManuallyDrop::new(P::new_node(n)))
+            Node(ManuallyDrop::new(P::NodePtr::ptr_new(n)))
         })
     }
 
@@ -324,62 +339,66 @@ impl<K: Ord + Clone, V: Clone, P: PtrAlloc<K, V, SIZE>, const SIZE: usize>
     #[cold]
     #[inline(never)]
     fn clone_unique_acyclic(&mut self) {
-        let was = P::node_is_acyclic(&self.0);
+        let was = self.0.ptr_is_acyclic();
         let mut n = Self::take_empty();
-        unsafe {
-            P::node_set_acyclic(&mut n.0, was);
-            let (inner, guard) = P::node_get_mut_acyclic(&mut *n.0).unwrap();
+        unsafe { n.0.ptr_set_acyclic(was) };
+        {
+            let (inner, guard) = n.0.ptr_get_mut_acyclic().unwrap();
             *inner = (**self.0).clone();
-            guard.keep_acyclic();
+            unsafe { guard.keep_acyclic() };
         }
         *self = n;
     }
 
     #[cfg(feature = "pool")]
     #[inline]
-    unsafe fn make_mut_acyclic(
+    fn make_mut_acyclic(
         &mut self,
-    ) -> (&mut NodeInner<K, V, P, SIZE>, P::AcyclicGuard) {
-        match P::node_get_mut_acyclic(&mut *self.0).map(|(n, g)| (n as *mut _, g)) {
-            Some((n, g)) => (&mut *n, g),
-            None => {
-                self.clone_unique_acyclic();
-                P::node_get_mut_acyclic(&mut *self.0).unwrap()
-            }
+    ) -> (
+        &mut NodeInner<K, V, P, SIZE>,
+        <P::NodePtr as SharedPtr<NodeInner<K, V, P, SIZE>>>::AcyclicGuard<'_>,
+    ) {
+        let ptr: *mut P::NodePtr = &mut *self.0;
+        if let Some(pair) = unsafe { (*ptr).ptr_get_mut_acyclic() } {
+            return pair;
         }
+        self.clone_unique_acyclic();
+        (*self.0).ptr_get_mut_acyclic().unwrap()
     }
 
     #[cfg(not(feature = "pool"))]
     #[inline]
-    unsafe fn make_mut_acyclic(
+    fn make_mut_acyclic(
         &mut self,
-    ) -> (&mut NodeInner<K, V, P, SIZE>, P::AcyclicGuard) {
-        P::node_make_mut_acyclic(&mut self.0)
+    ) -> (
+        &mut NodeInner<K, V, P, SIZE>,
+        <P::NodePtr as SharedPtr<NodeInner<K, V, P, SIZE>>>::AcyclicGuard<'_>,
+    ) {
+        self.0.ptr_make_mut_acyclic()
     }
 
     #[cfg(feature = "pool")]
     fn make_mut<'a>(&'a mut self) -> &'a mut NodeInner<K, V, P, SIZE> {
-        match P::node_get_mut(&mut *self.0).map(|n| n as *mut _) {
-            Some(t) => unsafe { &mut *t },
-            None => {
-                let mut n = Self::take_empty();
-                *P::node_get_mut(&mut *n.0).unwrap() = (**self.0).clone();
-                *self = n;
-                P::node_get_mut(&mut *self.0).unwrap()
-            }
+        let ptr: *mut P::NodePtr = &mut *self.0;
+        if let Some(t) = unsafe { (*ptr).ptr_get_mut() } {
+            return t;
         }
+        let mut n = Self::take_empty();
+        *n.0.ptr_get_mut().unwrap() = (**self.0).clone();
+        *self = n;
+        (*self.0).ptr_get_mut().unwrap()
     }
 
     #[cfg(not(feature = "pool"))]
     fn make_mut(&mut self) -> &mut NodeInner<K, V, P, SIZE> {
-        P::node_make_mut(&mut self.0)
+        self.0.ptr_make_mut()
     }
 
     // The pointer is the smart pointer's own, not one made from the reference
     // `make_mut` returns, so a later `make_mut` of this node leaves it valid.
     fn make_mut_ptr(&mut self) -> NodeMut<K, V, P, SIZE> {
         self.make_mut();
-        NodeMut(unsafe { NonNull::new_unchecked(P::node_as_ptr(self.ptr()) as *mut _) })
+        NodeMut(unsafe { NonNull::new_unchecked(self.ptr().ptr_as_ptr() as *mut _) })
     }
 }
 
@@ -388,7 +407,7 @@ pub(crate) struct WeakNode<
     V: Clone,
     P: PtrMode<K, V, SIZE>,
     const SIZE: usize,
->(P::WeakNodePtr);
+>(<P::NodePtr as SharedPtr<NodeInner<K, V, P, SIZE>>>::Weak);
 
 impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Clone
     for WeakNode<K, V, P, SIZE>
@@ -423,11 +442,11 @@ impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize>
     fn upgrade(&self) -> Option<Node<K, V, P, SIZE>> {
         #[cfg(feature = "pool")]
         {
-            P::node_upgrade(&self.0).map(|n| Node(ManuallyDrop::new(n)))
+            P::NodePtr::ptr_upgrade(&self.0).map(|n| Node(ManuallyDrop::new(n)))
         }
         #[cfg(not(feature = "pool"))]
         {
-            P::node_upgrade(&self.0).map(Node)
+            P::NodePtr::ptr_upgrade(&self.0).map(Node)
         }
     }
 }
@@ -1144,14 +1163,14 @@ where
     pub(crate) fn strong_count(&self) -> usize {
         match self {
             Tree::Empty => 0,
-            Tree::Node(n) => P::node_strong_count(n.ptr()),
+            Tree::Node(n) => n.ptr().ptr_strong_count(),
         }
     }
 
     pub(crate) fn weak_count(&self) -> usize {
         match self {
             Tree::Empty => 0,
-            Tree::Node(n) => P::node_weak_count(n.ptr()),
+            Tree::Node(n) => n.ptr().ptr_weak_count(),
         }
     }
 
@@ -1192,7 +1211,14 @@ where
     fn is_acyclic_fast(&self) -> bool {
         match self {
             Tree::Empty => true,
-            Tree::Node(n) => P::node_is_acyclic(n.ptr()),
+            Tree::Node(n) => n.ptr().ptr_is_acyclic(),
+        }
+    }
+
+    #[cfg(feature = "gc")]
+    pub(crate) fn refresh_acyclic(&mut self) {
+        if let Tree::Node(n) = self {
+            n.refresh_acyclic_deep();
         }
     }
 
@@ -1511,12 +1537,12 @@ where
             pack_height_and_size(1 + max(l.height(), r.height()), l.len() + r.len());
         let acyclic =
             elts.is_acyclic_fast() && l.is_acyclic_fast() && r.is_acyclic_fast();
-        let mut t = Node::take_empty();
+        let mut t: Node<K, V, P, SIZE> = Node::take_empty();
         if acyclic {
-            unsafe { P::node_set_acyclic(&mut t.0, true) };
+            unsafe { t.0.ptr_set_acyclic(true) };
         }
         {
-            let (inner, guard) = unsafe { P::node_get_mut_acyclic(&mut t.0) }.unwrap();
+            let (inner, guard) = t.0.ptr_get_mut_acyclic().unwrap();
             inner.live = MaybeUninit::new(Live {
                 elts,
                 min_key,
@@ -1526,7 +1552,7 @@ where
             inner.right = r.clone();
             inner.height_and_size = height_and_size;
             if acyclic {
-                guard.keep_acyclic();
+                unsafe { guard.keep_acyclic() };
             }
         }
         Tree::Node(t)
@@ -1549,7 +1575,7 @@ where
             right: r.clone(),
             height_and_size,
         };
-        Tree::Node(Node(P::new_node(n)))
+        Tree::Node(Node(P::NodePtr::ptr_new(n)))
     }
 
     fn in_bal(l: &Tree<K, V, P, SIZE>, r: &Tree<K, V, P, SIZE>) -> bool {
@@ -1778,9 +1804,9 @@ where
                     Concat(Tree<K, V, P, SIZE>, Tree<K, V, P, SIZE>),
                     Stay,
                 }
-                let was_acyclic = P::node_is_acyclic(node.ptr());
+                let was_acyclic = node.ptr().ptr_is_acyclic();
                 let (res, after) = {
-                    let (tn, guard) = unsafe { node.make_mut_acyclic() };
+                    let (tn, guard) = node.make_mut_acyclic();
                     let leaf = match (&tn.left, &tn.right) {
                         (&Tree::Empty, &Tree::Empty) => true,
                         (_, _) => false,
@@ -1870,7 +1896,7 @@ where
                         },
                     };
                     if ok {
-                        guard.keep_acyclic();
+                        unsafe { guard.keep_acyclic() };
                     }
                     out
                 };
@@ -2025,9 +2051,9 @@ where
         match self {
             Tree::Empty => None,
             Tree::Node(ref mut node) => {
-                let was_acyclic = P::node_is_acyclic(node.ptr());
+                let was_acyclic = node.ptr().ptr_is_acyclic();
                 let (res, replace) = {
-                    let (tn, guard) = unsafe { node.make_mut_acyclic() };
+                    let (tn, guard) = node.make_mut_acyclic();
                     let out = match tn.elts().get(k) {
                         Loc::NotPresent(_) => (None, None),
                         Loc::Here(i) => {
@@ -2074,7 +2100,7 @@ where
                             }
                         }
                     };
-                    guard.keep_acyclic();
+                    unsafe { guard.keep_acyclic() };
                     out
                 };
                 match replace {
@@ -2090,7 +2116,7 @@ where
         }
     }
 
-    // CR claude for gemini: [perf/medium] In gc mode a map of cycle-capable
+    // XCR claude for gemini: [perf/medium] In gc mode a map of cycle-capable
     // values loses its acyclic flag for good once `&mut V` is handed out, and
     // from then on pays the collector's slow path on every shared clone and
     // drop. `get_mut_cow` clears the flag on each node down to the chunk
@@ -2111,6 +2137,16 @@ where
     // chunk that really holds a cycle; or a public `refresh_acyclic(&mut self)`
     // that walks only unflagged nodes, for a caller to run after a batch of
     // `&mut V` edits. (cg-01)
+    // 2026-12-08 gemini: Preserved ACYCLIC on get_mut_cow miss via
+    // make_mut_acyclic, added chunk refresh_acyclic on unflagged chunks in
+    // Chunk::update_mut and Chunk::remove_elt_at_mut, and exposed
+    // refresh_acyclic(&mut self) on gc::map::Map and gc::set::Set walking only
+    // uniquely owned unflagged nodes/chunks. Pinned by
+    // gc_get_mut_cow_miss_and_in_place_cow_restore_acyclic,
+    // gc_refresh_acyclic_recovers_after_mut_edits_and_respects_cycles_and_sharing,
+    // and the randomized
+    // gc_random_ops_keep_acyclic_flags_truthful_and_leak_nothing test in
+    // src/tests.rs.
     pub(crate) fn get_mut_cow<'a, Q>(&'a mut self, k: &Q) -> Option<&'a mut V>
     where
         Q: ?Sized + Ord,
@@ -2119,15 +2155,20 @@ where
         match self {
             Tree::Empty => None,
             Tree::Node(tn) => {
-                let tn = tn.make_mut();
-                match (k.cmp(tn.min_key().borrow()), k.cmp(tn.max_key().borrow())) {
-                    (Ordering::Less, _) => tn.left.get_mut_cow(k),
-                    (_, Ordering::Greater) => tn.right.get_mut_cow(k),
-                    (_, _) => match tn.elts().get_local(k) {
-                        Some(i) => Some(tn.elts_mut().val_mut(i)),
-                        None => None,
-                    },
+                let (tn, guard) = tn.make_mut_acyclic();
+                let res =
+                    match (k.cmp(tn.min_key().borrow()), k.cmp(tn.max_key().borrow())) {
+                        (Ordering::Less, _) => tn.left.get_mut_cow(k),
+                        (_, Ordering::Greater) => tn.right.get_mut_cow(k),
+                        (_, _) => match tn.elts().get_local(k) {
+                            Some(i) => Some(tn.elts_mut().val_mut(i)),
+                            None => None,
+                        },
+                    };
+                if res.is_none() {
+                    unsafe { guard.keep_acyclic() };
                 }
+                res
             }
         }
     }
@@ -2228,7 +2269,7 @@ where
                         panic!("chunk is flagged acyclic but holds a pair that is not")
                     };
                     let acyclic = elts_acyclic && left_acyclic && right_acyclic;
-                    if P::node_is_acyclic(tn.ptr()) && !acyclic {
+                    if tn.ptr().ptr_is_acyclic() && !acyclic {
                         panic!("node is flagged acyclic but reaches a pair that is not")
                     };
                     let th = max(thl, thr).saturating_add(1);
@@ -2282,13 +2323,13 @@ impl<'a, K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize>
     /// The node's allocation address: equal for two views of one node,
     /// distinct for two nodes that are both alive.
     pub fn identity(&self) -> usize {
-        P::node_as_ptr(self.0.ptr()) as *const () as usize
+        self.0.ptr().ptr_as_ptr() as *const () as usize
     }
 
     /// How many owners the node has: the maps whose root it is, the
     /// nodes it is a subtree of, and the handles that keep it.
     pub fn strong_count(&self) -> usize {
-        P::node_strong_count(self.0.ptr())
+        self.0.ptr().ptr_strong_count()
     }
 
     /// An owned reference to this node.

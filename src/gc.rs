@@ -82,6 +82,41 @@ where
     }
 }
 
+impl<K, V, const SIZE: usize> ChunkMap<K, V, GcMode, SIZE>
+where
+    K: Ord + Clone + trashpit::Trace + 'static,
+    V: Clone + trashpit::Trace + 'static,
+{
+    /// Recompute the dynamic `ACYCLIC` fast-path flag on uniquely owned,
+    /// currently unflagged nodes and chunks.
+    ///
+    /// Methods that hand out `&mut V` (such as [`get_mut_cow`](Self::get_mut_cow),
+    /// [`get_or_insert_cow`](Self::get_or_insert_cow),
+    /// [`iter_mut_cow`](Self::iter_mut_cow), and
+    /// [`range_mut_cow`](Self::range_mut_cow)) conservatively clear `ACYCLIC`
+    /// along the paths they visit. Call this after a batch of such edits if the
+    /// resulting values are acyclic to restore the lock-free clone/drop fast
+    /// path. Already-acyclic subtrees are skipped in O(1), and shared nodes or
+    /// chunks are left untouched without cloning.
+    pub fn refresh_acyclic(&mut self) {
+        self.0.refresh_acyclic();
+    }
+}
+
+impl<K, const SIZE: usize> ChunkSet<K, GcMode, SIZE>
+where
+    K: Ord + Clone + trashpit::Trace + 'static,
+{
+    /// Recompute the dynamic `ACYCLIC` fast-path flag on uniquely owned,
+    /// currently unflagged nodes and chunks.
+    ///
+    /// Already-acyclic subtrees are skipped in O(1), and shared nodes or chunks
+    /// are left untouched without cloning.
+    pub fn refresh_acyclic(&mut self) {
+        self.0.refresh_acyclic();
+    }
+}
+
 pub mod map {
     pub use crate::chunk::DEFAULT_SIZE;
     use crate::{
