@@ -48,7 +48,7 @@ for each mode:
 
 * `map` / `set` (`Arc`): thread-safe, `no_std`, default aliases (`Map`, `MapS`, `MapM`, `MapL`, `Set`, ...).
 * `rc::map` / `rc::set` (`Rc`): single-threaded, `no_std`, avoids atomic reference counts.
-* `gc::map` / `gc::set` (`trashpit::Gc`, behind the `gc` feature): cycle-collected maps and sets implementing `trashpit::Trace`, tracking dynamic acyclicity so acyclic values stay on the lock-free clone/drop fast path, with `refresh_acyclic(&mut self)` to recover the flag after batches of `&mut V` edits.
+* `gc::map` / `gc::set` (`trashpit::Gc`, behind the `gc` feature): cycle-collected maps and sets implementing `trashpit::Trace`. Because copy-on-write copies shared nodes, a map of plain immutable values cannot cycle on its own — use `gc` only when keys or values hold cooperative interior mutability (`GcMutex`, `GcRwLock`, `GcOnceLock`) that may point back to the map or set (e.g., persistent environments or cyclic graphs). Acyclic instances stay on the lock-free clone/drop fast path, with `refresh_acyclic(&mut self)` to recover the flag after batches of `&mut V` edits. See [trashpit](https://github.com/estokes/trashpit) for details on tracing, cooperative locks, and cycle collection.
 
 # License
 This project is dual licensed under the MIT or the Apache 2 at your discretion.

@@ -1,9 +1,63 @@
 //! Cycle-collected (`trashpit::Gc`) immutable maps and sets.
 //!
 //! These share the same tree implementation and API as [`crate::map`] and
-//! [`crate::set`], backed by [`trashpit::Gc`] so maps and sets can participate
-//! in cyclic graphs and be reclaimed by [`trashpit::collect`] while keeping
-//! lock-free, acyclic fast-path drops when keys and values cannot form cycles.
+//! [`crate::set`], backed by [`trashpit::Gc`] instead of `Arc`.
+//!
+//! # When to use `gc`
+//!
+//! Because persistent updates allocate new nodes and copy-on-write (`*_cow`)
+//! methods copy whenever a node is shared, a map or set of immutable keys and
+//! values can never form a reference cycle on its own. If your keys and values
+//! do not contain interior mutability that can point back to the map or set,
+//! use [`crate::map`] / [`crate::set`] (or [`crate::rc`] for single-threaded
+//! use) instead.
+//!
+//! Use `gc` when keys or values hold cooperative interior mutability
+//! ([`trashpit::GcMutex`], [`trashpit::GcRwLock`], or [`trashpit::GcOnceLock`])
+//! that may point back to the map or set — for example, persistent
+//! environments, closures/scopes, or cyclic graphs where an `Arc`-backed map
+//! would hide the cycle from the collector and leak it.
+//!
+//! See the [`trashpit`] crate documentation for details on the [`trashpit::Trace`]
+//! contract, cooperative locks, automatic vs. explicit [`trashpit::collect`],
+//! and `Drop` lock-ordering rules.
+//!
+//! # Performance and `refresh_acyclic`
+//!
+//! Both [`map::Map`] and [`set::Set`] propagate `trashpit`'s static
+//! (`MAY_CYCLE`) and dynamic (`ACYCLIC`) fast paths: maps whose keys and values
+//! currently reach no cooperative locks stay on the lock-free clone/drop fast
+//! path across persistent, COW, and pooled operations. Methods that hand out
+//! `&mut V` (`get_mut_cow`, `get_or_insert_cow`, `iter_mut_cow`,
+//! `range_mut_cow`) conservatively clear `ACYCLIC` on the nodes they visit; call
+//! [`ChunkMap::refresh_acyclic`] after a batch of `&mut V` edits if the values
+//! are acyclic to restore the fast path.
+//!
+//! # Example
+//!
+//! ```
+//! use immutable_chunkmap::gc::map::MapM;
+//! use trashpit::{Gc, GcMutex, Trace, TraceResult, Visitor, collect};
+//!
+//! #[derive(Clone)]
+//! struct Cell(Gc<GcMutex<Option<MapM<&'static str, Cell>>>>);
+//!
+//! unsafe impl Trace for Cell {
+//!     const MAY_CYCLE: bool = true;
+//!     fn is_acyclic(&self) -> bool { self.0.is_acyclic() }
+//!     fn trace(&self, v: &mut Visitor<'_>) -> TraceResult { self.0.trace(v) }
+//! }
+//!
+//! let weak = {
+//!     let cell = Cell(Gc::new(GcMutex::new(None)));
+//!     let env = MapM::new().insert("self", cell.clone()).0;
+//!     *cell.0.lock() = Some(env.clone());
+//!     env.downgrade()
+//! };
+//!
+//! collect();
+//! assert!(weak.upgrade().is_none());
+//! ```
 
 use crate::{
     map::{ChunkMap, WeakChunkMapRef},
