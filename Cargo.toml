@@ -1,16 +1,5 @@
 [package]
 name = "immutable-chunkmap"
-# CR claude for eric: [doc-drift/low] The rc and gc modes are new public
-# surface (`rc`, `gc`, `ptr`, `ChunkMap`, `ChunkSet`, and a pointer-mode
-# parameter on `NodeRef`, `NodeHandle`, `Iter` and `IterMut`), but the version
-# is still 2.1.8 and neither Changelog nor README mentions them; Changelog
-# still says the rc module was removed because it measured no faster than arc.
-# The `gc` feature depends on trashpit by path at 0.1.0, which is not
-# published, so this crate cannot be published with it yet. (cg-04)
-# 2026-12-08 gemini: Updated README.md (Pointer Modes section), Changelog (2.2.0
-# unreleased entry), and bumped version to 2.2.0. Left open because publishing
-# remains blocked on publishing trashpit 0.1.0 and poolshark (with try_take) and
-# removing path overrides in Cargo.toml.
 version = "2.2.0"
 authors = ["Eric Stokes <letaris@gmail.com>"]
 publish = true
