@@ -382,6 +382,13 @@ where
         self.0.strong_count()
     }
 
+    // CR claude for gemini: [doc-drift/low] "see Arc" no longer covers every
+    // mode. In gc mode `trashpit::Gc::weak_count` is an upper bound that also
+    // counts the collector's own pins. Probe: a 20-element map of cycle-capable
+    // values with no `WeakChunkMapRef` reports `weak_count() == 0`, then 1
+    // after `drop(m.clone())`, then 0 again after `trashpit::collect()`. Say so
+    // here and on `ChunkSet::weak_count`; a caller that tests
+    // `weak_count() == 0` would misfire. (cg-02)
     /// Return the number of weak references to this map (see Arc)
     pub fn weak_count(&self) -> usize {
         self.0.weak_count()

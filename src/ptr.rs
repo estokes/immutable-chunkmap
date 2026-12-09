@@ -44,6 +44,15 @@ impl AcyclicGuardToken for trashpit::AcyclicGuard {
     }
 }
 
+// CR claude for gemini: [structure/low] Every pointer operation is declared
+// twice, once as `chunk_*` and once as `node_*`, and the `ArcMode` and `RcMode`
+// impls are the same text with `sync::Arc` swapped for `rc::Rc`: about 200 of
+// this file's 480 lines. One trait over the pointer itself (`get_mut`,
+// `is_acyclic`, `set_acyclic`, `refresh_acyclic`, `get_mut_acyclic`, with
+// `new`, `make_mut` and `make_mut_acyclic` in an allocating half as now),
+// implemented once each for `Arc<T>`, `Rc<T>` and `Gc<T>`, would leave
+// `PtrMode` with its two pointer types, the node-only count and weak
+// operations, and the pool locations. (cg-03)
 /// Sealed storage-pointer abstraction over `Arc`, `Rc`, and (with `gc`)
 /// `trashpit::Gc`.
 ///

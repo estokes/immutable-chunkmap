@@ -2090,6 +2090,27 @@ where
         }
     }
 
+    // CR claude for gemini: [perf/medium] In gc mode a map of cycle-capable
+    // values loses its acyclic flag for good once `&mut V` is handed out, and
+    // from then on pays the collector's slow path on every shared clone and
+    // drop. `get_mut_cow` clears the flag on each node down to the chunk
+    // (`Node::make_mut`, `Chunk::val_mut`), and `Chunk::update_mut` never
+    // recomputes a cleared flag, so no in-place operation brings it back.
+    // Probe (i32 keys, SIZE 8, 200 acyclic values): after one `get_mut_cow`
+    // that stores an acyclic value, `is_acyclic()` stays false through
+    // `insert_cow` of every key and `remove_cow` of half of them; only a
+    // persistent update of that chunk restores it. A `get_mut_cow` that misses
+    // clears the path too, and so does `iter_mut_cow` with no writes. Cost, one
+    // run of `cowbench 200000` on ryouko: shared `get_mut_cow` takes 1520 ns in
+    // gc mode against 527 ns for Arc (dyn_ptr, SIZE 32) and 2234 against 1127
+    // (dyn_val), while shared `insert_cow`, which keeps the flag, is within 6%
+    // of Arc. Options: keep the flag when `get_mut_cow` returns `None`
+    // (`make_mut_acyclic`, and keep unless a `&mut V` goes out); recompute an
+    // unflagged chunk in the `After::Stay` arm of `Tree::update_cow` before
+    // the node is refreshed, at up to SIZE `is_acyclic` calls per update of a
+    // chunk that really holds a cycle; or a public `refresh_acyclic(&mut self)`
+    // that walks only unflagged nodes, for a caller to run after a batch of
+    // `&mut V` edits. (cg-01)
     pub(crate) fn get_mut_cow<'a, Q>(&'a mut self, k: &Q) -> Option<&'a mut V>
     where
         Q: ?Sized + Ord,
@@ -2181,14 +2202,14 @@ where
             lower: Option<&K>,
             upper: Option<&K>,
             len: usize,
-        ) -> (u8, usize)
+        ) -> (u8, usize, bool)
         where
             K: Ord + Clone + Debug,
             V: Clone + Debug,
             P: PtrMode<K, V, SIZE>,
         {
             match *t {
-                Tree::Empty => (0, len),
+                Tree::Empty => (0, len, true),
                 Tree::Node(ref tn) => {
                     if !in_range(lower, upper, tn.elts()) {
                         panic!("tree invariant violated lower\n{:#?}\n\nupper\n{:#?}\n\nelts\n{:#?}\n\ntree\n{:#?}",
@@ -2197,10 +2218,19 @@ where
                     if !sorted(tn.elts()) {
                         panic!("elements isn't sorted")
                     };
-                    let (thl, len) =
+                    let (thl, len, left_acyclic) =
                         check(&tn.left, lower, tn.elts().min_elt().map(|(k, _)| k), len);
-                    let (thr, len) =
+                    let (thr, len, right_acyclic) =
                         check(&tn.right, tn.elts().max_elt().map(|(k, _)| k), upper, len);
+                    let elts_acyclic =
+                        tn.elts().into_iter().all(|(k, v)| P::kv_is_acyclic(k, v));
+                    if tn.elts().is_acyclic_fast() && !elts_acyclic {
+                        panic!("chunk is flagged acyclic but holds a pair that is not")
+                    };
+                    let acyclic = elts_acyclic && left_acyclic && right_acyclic;
+                    if P::node_is_acyclic(tn.ptr()) && !acyclic {
+                        panic!("node is flagged acyclic but reaches a pair that is not")
+                    };
                     let th = max(thl, thr).saturating_add(1);
                     let (hl, hr) = (tn.left.height(), tn.right.height());
                     let ub = max(hl, hr) - min(hl, hr);
@@ -2217,13 +2247,13 @@ where
                     if ub > 2 {
                         panic!("tree is unbalanced {:#?} tree: {:#?}", ub, t)
                     };
-                    (th, len + tn.elts().len())
+                    (th, len + tn.elts().len(), acyclic)
                 }
             }
         }
 
         //println!("{:#?}", self);
-        let (_height, tlen) = check(self, None, None, 0);
+        let (_height, tlen, _acyclic) = check(self, None, None, 0);
         let len = self.len();
         if len != tlen {
             panic!("len is wrong {} vs {}", len, tlen)

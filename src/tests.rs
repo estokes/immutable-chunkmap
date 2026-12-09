@@ -3520,4 +3520,253 @@ mod gc_tests {
         assert_eq!(live.load(AOrd::SeqCst), 0);
         assert!(weak.upgrade().is_none());
     }
+
+    // A value for the randomized test: `Int` cannot reach a lock, `Cycle` can.
+    #[derive(Clone)]
+    enum RVal {
+        Int(i32),
+        Cycle(i32, RSlot, #[allow(dead_code)] DropToken),
+    }
+
+    type RMap = GcMap<i32, RVal, 4>;
+    type RSlot = Gc<GcMutex<Option<RMap>>>;
+
+    impl RVal {
+        fn id(&self) -> i32 {
+            match self {
+                RVal::Int(id) | RVal::Cycle(id, _, _) => *id,
+            }
+        }
+    }
+
+    impl core::fmt::Debug for RVal {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            write!(f, "{}", self.id())
+        }
+    }
+
+    unsafe impl Trace for RVal {
+        const MAY_CYCLE: bool = true;
+
+        fn is_acyclic(&self) -> bool {
+            match self {
+                RVal::Int(_) => true,
+                RVal::Cycle(_, slot, _) => slot.is_acyclic(),
+            }
+        }
+
+        fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+            match self {
+                RVal::Int(_) => Ok(()),
+                RVal::Cycle(_, slot, _) => slot.trace(visitor),
+            }
+        }
+    }
+
+    // Random operations over a few maps that share structure, with one value in
+    // eight able to reach a lock. After every step each touched map must match
+    // its model and pass `invariant`, which checks that no chunk or node is
+    // flagged acyclic while it reaches such a value. At the end every map is
+    // stored in a slot its values point at, so a flag that hid one of those
+    // values from the collector shows up as a leak.
+    //
+    // A failure prints its seed; rerun it with CHUNKMAP_GC_SEED=<seed>.
+    #[test]
+    fn gc_random_ops_keep_acyclic_flags_truthful_and_leak_nothing() {
+        use alloc::collections::{BTreeMap, BTreeSet};
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+
+        const MAPS: usize = 4;
+        const KEYS: i32 = 160;
+
+        fn rval(
+            rng: &mut StdRng,
+            next_id: &mut i32,
+            slots: &[RSlot],
+            live: &StdArc<AtomicUsize>,
+        ) -> RVal {
+            *next_id += 1;
+            if rng.gen_ratio(1, 8) {
+                let slot = slots[rng.gen_range(0..MAPS)].clone();
+                RVal::Cycle(*next_id, slot, DropToken::new(live))
+            } else {
+                RVal::Int(*next_id)
+            }
+        }
+
+        fn check(seed: u64, step: usize, m: &RMap, model: &BTreeMap<i32, i32>) {
+            m.invariant();
+            assert!(
+                m.into_iter()
+                    .map(|(k, v)| (*k, v.id()))
+                    .eq(model.iter().map(|(k, v)| (*k, *v))),
+                "seed {} step {}: map and model differ",
+                seed,
+                step
+            );
+        }
+
+        let fixed = std::env::var("CHUNKMAP_GC_SEED")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok());
+        let (rounds, steps) = if cfg!(miri) { (1, 200) } else { (8, 4000) };
+        for _ in 0..if fixed.is_some() { 1 } else { rounds } {
+            let seed = fixed.unwrap_or_else(|| rand::thread_rng().gen());
+            std::eprintln!("gc random ops: seed {}", seed);
+            let mut rng = StdRng::seed_from_u64(seed);
+            let live = StdArc::new(AtomicUsize::new(0));
+            let slots: Vec<RSlot> =
+                (0..MAPS).map(|_| Gc::new(GcMutex::new(None))).collect();
+            let mut maps: Vec<RMap> = (0..MAPS).map(|_| RMap::new()).collect();
+            let mut models: Vec<BTreeMap<i32, i32>> = vec![BTreeMap::new(); MAPS];
+            let mut next_id = 0;
+
+            for step in 0..steps {
+                let a = rng.gen_range(0..MAPS);
+                let b = rng.gen_range(0..MAPS);
+                let k = rng.gen_range(0..KEYS);
+                match rng.gen_range(0..19) {
+                    0 => {
+                        let v = rval(&mut rng, &mut next_id, &slots, &live);
+                        let prev = models[a].insert(k, v.id());
+                        let (m, old) = maps[a].insert(k, v);
+                        assert_eq!(old.map(|v| v.id()), prev);
+                        maps[a] = m;
+                    }
+                    1 | 2 => {
+                        let v = rval(&mut rng, &mut next_id, &slots, &live);
+                        let prev = models[a].insert(k, v.id());
+                        assert_eq!(maps[a].insert_cow(k, v).map(|v| v.id()), prev);
+                    }
+                    3 => {
+                        let prev = models[a].remove(&k);
+                        let (m, old) = maps[a].remove(&k);
+                        assert_eq!(old.map(|v| v.id()), prev);
+                        maps[a] = m;
+                    }
+                    4 | 5 => {
+                        let prev = models[a].remove(&k);
+                        assert_eq!(maps[a].remove_cow(&k).map(|v| v.id()), prev);
+                    }
+                    6 | 7 => {
+                        let v = rval(&mut rng, &mut next_id, &slots, &live);
+                        let delete = rng.gen_ratio(1, 3);
+                        if delete {
+                            models[a].remove(&k);
+                        } else {
+                            models[a].insert(k, v.id());
+                        }
+                        let mut f = |k, v, _: Option<(&i32, &RVal)>| {
+                            if delete {
+                                None
+                            } else {
+                                Some((k, v))
+                            }
+                        };
+                        if rng.gen() {
+                            maps[a].update_cow(k, v, &mut f);
+                        } else {
+                            maps[a] = maps[a].update(k, v, &mut f).0;
+                        }
+                    }
+                    8 => {
+                        let keys: BTreeSet<i32> = (0..rng.gen_range(1..40))
+                            .map(|_| rng.gen_range(0..KEYS))
+                            .collect();
+                        let kvs: Vec<(i32, RVal)> = keys
+                            .into_iter()
+                            .map(|k| (k, rval(&mut rng, &mut next_id, &slots, &live)))
+                            .collect();
+                        for (k, v) in &kvs {
+                            models[a].insert(*k, v.id());
+                        }
+                        maps[a] = maps[a].insert_many(kvs);
+                    }
+                    9 => {
+                        let keys: BTreeSet<i32> = (0..rng.gen_range(1..40))
+                            .map(|_| rng.gen_range(0..KEYS))
+                            .collect();
+                        for k in &keys {
+                            models[a].remove(k);
+                        }
+                        maps[a] = maps[a].remove_many(keys);
+                    }
+                    10 => {
+                        let m = maps[a].union(&maps[b], |_, v0, _| Some(v0.clone()));
+                        let mut model = models[b].clone();
+                        model.extend(models[a].iter().map(|(k, v)| (*k, *v)));
+                        maps[a] = m;
+                        models[a] = model;
+                    }
+                    11 => {
+                        let m = maps[a].intersect(&maps[b], |_, v0, _| Some(v0.clone()));
+                        let model = models[a]
+                            .iter()
+                            .filter(|(k, _)| models[b].contains_key(k))
+                            .map(|(k, v)| (*k, *v))
+                            .collect();
+                        maps[a] = m;
+                        models[a] = model;
+                    }
+                    12 => {
+                        let m = maps[a].diff(&maps[b], |_, _, _| None);
+                        let model = models[a]
+                            .iter()
+                            .filter(|(k, _)| !models[b].contains_key(k))
+                            .map(|(k, v)| (*k, *v))
+                            .collect();
+                        maps[a] = m;
+                        models[a] = model;
+                    }
+                    13 => {
+                        let v = rval(&mut rng, &mut next_id, &slots, &live);
+                        match maps[a].get_mut_cow(&k) {
+                            None => assert!(!models[a].contains_key(&k)),
+                            Some(cur) => {
+                                models[a].insert(k, v.id());
+                                *cur = v;
+                            }
+                        }
+                    }
+                    14 => {
+                        let v = rval(&mut rng, &mut next_id, &slots, &live);
+                        let id = *models[a].entry(k).or_insert(v.id());
+                        assert_eq!(maps[a].get_or_insert_cow(k, || v).id(), id);
+                    }
+                    15 => {
+                        let hi = k + rng.gen_range(0..40);
+                        for (k, cur) in maps[a].range_mut_cow(k..hi) {
+                            if rng.gen_ratio(1, 3) {
+                                let v = rval(&mut rng, &mut next_id, &slots, &live);
+                                models[a].insert(*k, v.id());
+                                *cur = v;
+                            }
+                        }
+                    }
+                    16 | 17 => {
+                        maps[b] = maps[a].clone();
+                        models[b] = models[a].clone();
+                    }
+                    _ => {
+                        if rng.gen() {
+                            let root = maps[a].root().map(|r| r.keep());
+                            maps[b] = RMap::from_root(root);
+                            models[b] = models[a].clone();
+                        } else {
+                            trashpit::collect();
+                        }
+                    }
+                }
+                check(seed, step, &maps[a], &models[a]);
+                check(seed, step, &maps[b], &models[b]);
+            }
+
+            for (slot, m) in slots.iter().zip(&maps) {
+                *slot.lock() = Some(m.clone());
+            }
+            drop((maps, slots));
+            trashpit::collect();
+            assert_eq!(live.load(AOrd::SeqCst), 0, "seed {}: leaked", seed);
+        }
+    }
 }
