@@ -359,9 +359,9 @@ where
     /// In `Arc` and `Rc` modes this is the exact number of live
     /// [`WeakChunkSetRef`] handles (equivalent to `Arc::weak_count` /
     /// `Rc::weak_count`). In `gc` mode (`trashpit::Gc::weak_count`), this is an
-    /// upper bound that also includes internal cycle-collector pins: a set
-    /// recently dropped while shared may report a non-zero weak count with no
-    /// `WeakChunkSetRef` alive until `trashpit::collect()` runs.
+    /// upper bound that also includes internal cycle-collector pins: after a
+    /// clone of the set is dropped it may be non-zero with no
+    /// `WeakChunkSetRef` alive, until the next collection.
     pub fn weak_count(&self) -> usize {
         self.0.weak_count()
     }

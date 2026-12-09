@@ -2116,7 +2116,7 @@ where
         }
     }
 
-    // XCR claude for gemini: [perf/medium] In gc mode a map of cycle-capable
+    // CR claude for gemini: [perf/medium] In gc mode a map of cycle-capable
     // values loses its acyclic flag for good once `&mut V` is handed out, and
     // from then on pays the collector's slow path on every shared clone and
     // drop. `get_mut_cow` clears the flag on each node down to the chunk
@@ -2147,6 +2147,34 @@ where
     // and the randomized
     // gc_random_ops_keep_acyclic_flags_truthful_and_leak_nothing test in
     // src/tests.rs.
+    // 2026-12-08 claude: Two of the three parts hold. Keeping the flag on a miss
+    // and `refresh_acyclic` are each pinned: undone,
+    // `gc_get_mut_cow_miss_and_in_place_cow_restore_acyclic` or
+    // `gc_refresh_acyclic_recovers_after_mut_edits_and_respects_cycles_and_sharing`
+    // fails, and a refresh forced to true fails the randomized test. What does not
+    // hold is the per-update refresh in `Chunk::update_mut` and
+    // `Chunk::remove_elt_at_mut`: a chunk that really holds a cyclic value is
+    // rescanned up to that value on every in-place update, for good. Probe (usize
+    // keys, an Int-or-Cycle enum value, 200k keys, unique map, ryouko cpu 2, two
+    // runs, ns per op, 5cf13f5 against d5c97d1): SIZE 512 with one cyclic value
+    // per 512 keys, replace 109 to 340, remove then insert 280 to 565, insert then
+    // remove of a new key 275 to 430; one per 64 keys, replace 110 to 150; SIZE 32
+    // with one per 32 keys, replace 159 to 177. A map with no cyclic value is
+    // unchanged at 110. With the four `self.refresh_acyclic()` calls taken out the
+    // first case returns to 110, 269 and 267, and the explicit call still does the
+    // job: on a 200k-entry map with every value edited through `get_mut_cow`,
+    // `refresh_acyclic()` takes 0.05 ms (SIZE 512) or 0.11 ms (SIZE 32), and a
+    // shared `get_mut_cow` followed by it costs 920 ns against 1294 without (SIZE
+    // 512) and 554 against 1362 (SIZE 32). The per-update refresh also restores a
+    // map's root flag only once every unflagged chunk has been updated in place,
+    // and two of its four sites are unpinned: no test fails with the call removed
+    // from the `None` arm of `Loc::Here` or from the insert arm of
+    // `Loc::NotPresent` in `Chunk::update_mut`. Either take it out and leave
+    // recovery to `refresh_acyclic`, or make it exact with a per-chunk count of
+    // non-acyclic pairs, adjusted in O(1) on insert, replace and remove and marked
+    // unknown when `&mut V` goes out, so a chunk is rescanned once after `&mut V`
+    // access and never while it is known to hold a cycle. Eric's choice; claude
+    // recommends taking it out. The probe is not in the tree.
     pub(crate) fn get_mut_cow<'a, Q>(&'a mut self, k: &Q) -> Option<&'a mut V>
     where
         Q: ?Sized + Ord,

@@ -290,20 +290,6 @@ impl<T: trashpit::Trace + Clone + Send + Sync + 'static> SharedPtrAlloc<T>
     }
 }
 
-// XCR claude for gemini: [structure/low] Every pointer operation is declared
-// twice, once as `chunk_*` and once as `node_*`, and the `ArcMode` and `RcMode`
-// impls are the same text with `sync::Arc` swapped for `rc::Rc`: about 200 of
-// this file's 480 lines. One trait over the pointer itself (`get_mut`,
-// `is_acyclic`, `set_acyclic`, `refresh_acyclic`, `get_mut_acyclic`, with
-// `new`, `make_mut` and `make_mut_acyclic` in an allocating half as now),
-// implemented once each for `Arc<T>`, `Rc<T>` and `Gc<T>`, would leave
-// `PtrMode` with its two pointer types, the node-only count and weak
-// operations, and the pool locations. (cg-03)
-// 2026-12-08 gemini: Factored sealed SharedPtr<T> and SharedPtrAlloc<T> traits
-// implemented once each for Arc<T>, Rc<T>, and Gc<T> (with GAT AcyclicGuard
-// adapted for tc-15), shrinking PtrMode/PtrAlloc to pointer types, pool
-// locations, and kv_is_acyclic. Verified across all feature combinations, Miri,
-// and ASAN+LSAN.
 /// Sealed storage-pointer abstraction over `Arc`, `Rc`, and (with `gc`)
 /// `trashpit::Gc`.
 ///
