@@ -2,7 +2,7 @@
 use crate::ptr::GcMode;
 use crate::{
     chunk::{Chunk, Loc, MutUpdate, Update, UpdateChunk},
-    ptr::{PtrAlloc, PtrMode},
+    ptr::{AcyclicGuardToken, PtrAlloc, PtrMode},
 };
 use alloc::vec::Vec;
 use arrayvec::ArrayVec;
@@ -235,8 +235,16 @@ impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Drop
     fn drop(&mut self) {
         // an ordinary local: if `reset` unwinds, this drops what it did not reach
         let mut ptr = unsafe { ManuallyDrop::take(&mut self.0) };
-        if let Some(inner) = P::node_get_mut(&mut ptr) {
-            unsafe { inner.reset() }
+        let empty = {
+            if let Some((inner, guard)) = unsafe { P::node_get_mut_acyclic(&mut ptr) } {
+                unsafe { inner.reset() };
+                guard.keep_acyclic();
+                true
+            } else {
+                false
+            }
+        };
+        if empty {
             if let Some(mut n) = unsafe { insert_raw(Self(ManuallyDrop::new(ptr))) } {
                 unsafe { ManuallyDrop::drop(&mut n.0) };
                 mem::forget(n); // don't call ourselves recursively
@@ -310,6 +318,43 @@ impl<K: Ord + Clone, V: Clone, P: PtrAlloc<K, V, SIZE>, const SIZE: usize>
             };
             Node(ManuallyDrop::new(P::new_node(n)))
         })
+    }
+
+    #[cfg(feature = "pool")]
+    #[cold]
+    #[inline(never)]
+    fn clone_unique_acyclic(&mut self) {
+        let was = P::node_is_acyclic(&self.0);
+        let mut n = Self::take_empty();
+        unsafe {
+            P::node_set_acyclic(&mut n.0, was);
+            let (inner, guard) = P::node_get_mut_acyclic(&mut *n.0).unwrap();
+            *inner = (**self.0).clone();
+            guard.keep_acyclic();
+        }
+        *self = n;
+    }
+
+    #[cfg(feature = "pool")]
+    #[inline]
+    unsafe fn make_mut_acyclic(
+        &mut self,
+    ) -> (&mut NodeInner<K, V, P, SIZE>, P::AcyclicGuard) {
+        match P::node_get_mut_acyclic(&mut *self.0).map(|(n, g)| (n as *mut _, g)) {
+            Some((n, g)) => (&mut *n, g),
+            None => {
+                self.clone_unique_acyclic();
+                P::node_get_mut_acyclic(&mut *self.0).unwrap()
+            }
+        }
+    }
+
+    #[cfg(not(feature = "pool"))]
+    #[inline]
+    unsafe fn make_mut_acyclic(
+        &mut self,
+    ) -> (&mut NodeInner<K, V, P, SIZE>, P::AcyclicGuard) {
+        P::node_make_mut_acyclic(&mut self.0)
     }
 
     #[cfg(feature = "pool")]
@@ -1143,6 +1188,14 @@ where
         }
     }
 
+    #[inline(always)]
+    fn is_acyclic_fast(&self) -> bool {
+        match self {
+            Tree::Empty => true,
+            Tree::Node(n) => P::node_is_acyclic(n.ptr()),
+        }
+    }
+
     // this is structured as a loop so that the optimizer can inline
     // the closure argument. Sadly it doesn't do that if get_gen is a
     // recursive function, and the difference is >10%. True as of
@@ -1456,17 +1509,26 @@ where
         let (min_key, max_key) = elts.min_max_key().unwrap();
         let height_and_size =
             pack_height_and_size(1 + max(l.height(), r.height()), l.len() + r.len());
+        let acyclic =
+            elts.is_acyclic_fast() && l.is_acyclic_fast() && r.is_acyclic_fast();
         let mut t = Node::take_empty();
-        let inner = P::node_get_mut(&mut t.0).unwrap();
-        inner.live = MaybeUninit::new(Live {
-            elts,
-            min_key,
-            max_key,
-        });
-        inner.left = l.clone();
-        inner.right = r.clone();
-        inner.height_and_size = height_and_size;
-        t.refresh_acyclic();
+        if acyclic {
+            unsafe { P::node_set_acyclic(&mut t.0, true) };
+        }
+        {
+            let (inner, guard) = unsafe { P::node_get_mut_acyclic(&mut t.0) }.unwrap();
+            inner.live = MaybeUninit::new(Live {
+                elts,
+                min_key,
+                max_key,
+            });
+            inner.left = l.clone();
+            inner.right = r.clone();
+            inner.height_and_size = height_and_size;
+            if acyclic {
+                guard.keep_acyclic();
+            }
+        }
         Tree::Node(t)
     }
 
@@ -1714,83 +1776,103 @@ where
                 > {
                     Replace(Tree<K, V, P, SIZE>),
                     Concat(Tree<K, V, P, SIZE>, Tree<K, V, P, SIZE>),
-                    Refresh,
+                    Stay,
                 }
+                let was_acyclic = P::node_is_acyclic(node.ptr());
                 let (res, after) = {
-                    let tn = node.make_mut();
+                    let (tn, guard) = unsafe { node.make_mut_acyclic() };
                     let leaf = match (&tn.left, &tn.right) {
                         (&Tree::Empty, &Tree::Empty) => true,
                         (_, _) => false,
                     };
-                    match tn.elts_mut().update_mut(q, d, leaf, f) {
+                    let (out, ok) = match tn.elts_mut().update_mut(q, d, leaf, f) {
                         MutUpdate::UpdateLeft(k, d) => {
                             let prev = tn.left.update_cow(k, d, f);
+                            let ok = !was_acyclic || tn.left.is_acyclic_fast();
                             if !Tree::in_bal(&tn.left, &tn.right) {
                                 (
-                                    prev,
-                                    After::Replace(Tree::bal(
-                                        &tn.left,
-                                        tn.elts().clone(),
-                                        &tn.right,
-                                    )),
+                                    (
+                                        prev,
+                                        After::Replace(Tree::bal(
+                                            &tn.left,
+                                            tn.elts().clone(),
+                                            &tn.right,
+                                        )),
+                                    ),
+                                    ok,
                                 )
                             } else {
                                 tn.update_height_and_size();
-                                (prev, After::Refresh)
+                                ((prev, After::Stay), ok)
                             }
                         }
                         MutUpdate::UpdateRight(k, d) => {
                             let prev = tn.right.update_cow(k, d, f);
+                            let ok = !was_acyclic || tn.right.is_acyclic_fast();
                             if !Tree::in_bal(&tn.left, &tn.right) {
                                 (
-                                    prev,
-                                    After::Replace(Tree::bal(
-                                        &tn.left,
-                                        tn.elts().clone(),
-                                        &tn.right,
-                                    )),
+                                    (
+                                        prev,
+                                        After::Replace(Tree::bal(
+                                            &tn.left,
+                                            tn.elts().clone(),
+                                            &tn.right,
+                                        )),
+                                    ),
+                                    ok,
                                 )
                             } else {
                                 tn.update_height_and_size();
-                                (prev, After::Refresh)
+                                ((prev, After::Stay), ok)
                             }
                         }
                         MutUpdate::Updated { overflow, previous } => match overflow {
                             None => {
                                 if tn.elts().len() > 0 {
                                     tn.mutated();
-                                    (previous, After::Refresh)
+                                    let ok = !was_acyclic || tn.elts().is_acyclic_fast();
+                                    ((previous, After::Stay), ok)
                                 } else {
                                     let l = mem::replace(&mut tn.left, Tree::Empty);
                                     let r = mem::replace(&mut tn.right, Tree::Empty);
-                                    (previous, After::Concat(l, r))
+                                    ((previous, After::Concat(l, r)), true)
                                 }
                             }
                             Some((ovk, ovv)) => {
                                 tn.mutated();
                                 let _ = tn.right.insert_cow(ovk, ovv);
                                 if tn.elts().len() > 0 {
+                                    let ok = !was_acyclic
+                                        || (tn.elts().is_acyclic_fast()
+                                            && tn.right.is_acyclic_fast());
                                     if !Tree::in_bal(&tn.left, &tn.right) {
                                         (
-                                            previous,
-                                            After::Replace(Tree::bal(
-                                                &tn.left,
-                                                tn.elts().clone(),
-                                                &tn.right,
-                                            )),
+                                            (
+                                                previous,
+                                                After::Replace(Tree::bal(
+                                                    &tn.left,
+                                                    tn.elts().clone(),
+                                                    &tn.right,
+                                                )),
+                                            ),
+                                            ok,
                                         )
                                     } else {
                                         tn.update_height_and_size();
-                                        (previous, After::Refresh)
+                                        ((previous, After::Stay), ok)
                                     }
                                 } else {
                                     let l = mem::replace(&mut tn.left, Tree::Empty);
                                     let r = mem::replace(&mut tn.right, Tree::Empty);
-                                    (previous, After::Concat(l, r))
+                                    ((previous, After::Concat(l, r)), true)
                                 }
                             }
                         },
+                    };
+                    if ok {
+                        guard.keep_acyclic();
                     }
+                    out
                 };
                 match after {
                     After::Replace(next) => *self = next,
@@ -1798,7 +1880,11 @@ where
                         *self = Tree::Empty;
                         *self = Tree::concat(&l, &r);
                     }
-                    After::Refresh => node.refresh_acyclic(),
+                    After::Stay => {
+                        if !was_acyclic {
+                            node.refresh_acyclic();
+                        }
+                    }
                 }
                 res
             }
@@ -1939,9 +2025,10 @@ where
         match self {
             Tree::Empty => None,
             Tree::Node(ref mut node) => {
+                let was_acyclic = P::node_is_acyclic(node.ptr());
                 let (res, replace) = {
-                    let tn = node.make_mut();
-                    match tn.elts().get(k) {
+                    let (tn, guard) = unsafe { node.make_mut_acyclic() };
+                    let out = match tn.elts().get(k) {
                         Loc::NotPresent(_) => (None, None),
                         Loc::Here(i) => {
                             if tn.elts().len() == 1 {
@@ -1986,11 +2073,17 @@ where
                                 (p, None)
                             }
                         }
-                    }
+                    };
+                    guard.keep_acyclic();
+                    out
                 };
                 match replace {
                     Some(next) => *self = next,
-                    None => node.refresh_acyclic(),
+                    None => {
+                        if !was_acyclic {
+                            node.refresh_acyclic();
+                        }
+                    }
                 }
                 res
             }

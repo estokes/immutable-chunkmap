@@ -1,16 +1,18 @@
 use arcstr::ArcStr;
-use netidx_value::{ValArray, Value};
+use netidx_value::Value;
 use rand::Rng;
 use smallvec::SmallVec;
 use std::{
+    cmp::Ordering,
     collections::HashSet,
-    hash::Hash,
+    hash::{Hash, Hasher},
     iter::FromIterator,
     mem,
     sync::{mpsc::channel, Arc},
     thread,
     time::Duration,
 };
+use trashpit::{Gc, GcMutex, Trace};
 
 pub(crate) const STRSIZE: usize = 32;
 
@@ -99,6 +101,113 @@ impl Rand for Value {
         }
         */
         Value::String(ArcStr::rand(r))
+    }
+}
+
+/// `MAY_CYCLE == true` integer-sized value (runtime-acyclic unless `Cycle` is
+/// constructed), isolating dynamic `ACYCLIC` tracking overhead without string
+/// comparison noise.
+#[derive(Clone, Trace)]
+pub(crate) enum DynUsize {
+    Int(usize),
+    #[allow(dead_code)]
+    Cycle(Gc<GcMutex<Option<DynUsize>>>),
+}
+
+impl DynUsize {
+    #[inline]
+    fn key(&self) -> (u8, usize) {
+        match self {
+            DynUsize::Int(n) => (0, *n),
+            DynUsize::Cycle(g) => (1, Gc::as_ptr(g) as usize),
+        }
+    }
+}
+
+impl PartialEq for DynUsize {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+impl Eq for DynUsize {}
+impl PartialOrd for DynUsize {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for DynUsize {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+impl Hash for DynUsize {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
+    }
+}
+impl Rand for DynUsize {
+    fn rand<R: Rng>(r: &mut R) -> Self {
+        DynUsize::Int(r.gen())
+    }
+}
+
+/// `MAY_CYCLE == true` string-holding enum modeled on `netidx_value::Value`
+/// (runtime-acyclic unless `Cycle` is constructed).
+#[derive(Clone, Trace)]
+pub(crate) enum DynVal {
+    Str(ArcStr),
+    #[allow(dead_code)]
+    Cycle(Gc<GcMutex<Option<DynVal>>>),
+}
+
+impl PartialEq for DynVal {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for DynVal {}
+impl PartialOrd for DynVal {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for DynVal {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (DynVal::Str(a), DynVal::Str(b)) => a.cmp(b),
+            (DynVal::Str(_), DynVal::Cycle(_)) => Ordering::Less,
+            (DynVal::Cycle(_), DynVal::Str(_)) => Ordering::Greater,
+            (DynVal::Cycle(a), DynVal::Cycle(b)) => {
+                (Gc::as_ptr(a) as usize).cmp(&(Gc::as_ptr(b) as usize))
+            }
+        }
+    }
+}
+impl Hash for DynVal {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            DynVal::Str(s) => {
+                0u8.hash(state);
+                s.hash(state);
+            }
+            DynVal::Cycle(g) => {
+                1u8.hash(state);
+                (Gc::as_ptr(g) as usize).hash(state);
+            }
+        }
+    }
+}
+impl Rand for DynVal {
+    fn rand<R: Rng>(r: &mut R) -> Self {
+        DynVal::Str(ArcStr::rand(r))
     }
 }
 

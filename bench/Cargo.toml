@@ -15,7 +15,8 @@ pool = ["immutable-chunkmap/pool"]
 
 [dependencies]
 smallvec = "1.0"
-immutable-chunkmap = { path = "../" }
+immutable-chunkmap = { path = "../", features = ["gc"] }
+trashpit = { path = "../../trashpit", features = ["arcstr"] }
 rand = "0.8"
 num_cpus = ">= 1.0"
 arcstr = "1"

@@ -25,6 +25,25 @@ pub struct RcMode;
 #[derive(Clone, Copy, Debug)]
 pub struct GcMode;
 
+/// Guard returned by acyclic-preserving mutable borrows on [`PtrMode`].
+pub trait AcyclicGuardToken: Sized {
+    /// Disarm the guard, preserving the allocation's `ACYCLIC` flag.
+    fn keep_acyclic(self);
+}
+
+impl AcyclicGuardToken for () {
+    #[inline(always)]
+    fn keep_acyclic(self) {}
+}
+
+#[cfg(feature = "gc")]
+impl AcyclicGuardToken for trashpit::AcyclicGuard {
+    #[inline(always)]
+    fn keep_acyclic(self) {
+        trashpit::AcyclicGuard::keep_acyclic(self);
+    }
+}
+
 /// Sealed storage-pointer abstraction over `Arc`, `Rc`, and (with `gc`)
 /// `trashpit::Gc`.
 ///
@@ -38,6 +57,7 @@ pub trait PtrMode<K: Ord + Clone, V: Clone, const SIZE: usize>:
     type ChunkPtr: Deref<Target = ChunkInner<K, V, SIZE>> + Clone;
     type NodePtr: Deref<Target = NodeInner<K, V, Self, SIZE>> + Clone;
     type WeakNodePtr: Clone;
+    type AcyclicGuard: AcyclicGuardToken;
 
     #[cfg(feature = "pool")]
     const CHUNK_POOL_LOC: LocationId;
@@ -65,6 +85,14 @@ pub trait PtrMode<K: Ord + Clone, V: Clone, const SIZE: usize>:
     #[inline(always)]
     fn chunk_refresh_acyclic(_p: &mut Self::ChunkPtr) {}
 
+    /// # Safety
+    /// The returned guard must be dropped or passed to `keep_acyclic` before `p`
+    /// is dropped, cloned, or shared; `keep_acyclic` requires the mutated chunk
+    /// to remain acyclic if it was acyclic.
+    unsafe fn chunk_get_mut_acyclic(
+        p: &mut Self::ChunkPtr,
+    ) -> Option<(&mut ChunkInner<K, V, SIZE>, Self::AcyclicGuard)>;
+
     fn node_get_mut(p: &mut Self::NodePtr) -> Option<&mut NodeInner<K, V, Self, SIZE>>;
     fn node_as_ptr(p: &Self::NodePtr) -> *const NodeInner<K, V, Self, SIZE>;
     fn node_strong_count(p: &Self::NodePtr) -> usize;
@@ -73,7 +101,24 @@ pub trait PtrMode<K: Ord + Clone, V: Clone, const SIZE: usize>:
     fn node_upgrade(w: &Self::WeakNodePtr) -> Option<Self::NodePtr>;
 
     #[inline(always)]
+    fn node_is_acyclic(_p: &Self::NodePtr) -> bool {
+        true
+    }
+
+    /// # Safety
+    /// If `acyclic` is `true`, the node must not currently be able to
+    /// transitively reach any cooperative cycle-collected lock.
+    #[inline(always)]
+    unsafe fn node_set_acyclic(_p: &mut Self::NodePtr, _acyclic: bool) {}
+
+    #[inline(always)]
     fn node_refresh_acyclic(_p: &mut Self::NodePtr) {}
+
+    /// # Safety
+    /// Same contract as [`PtrMode::chunk_get_mut_acyclic`].
+    unsafe fn node_get_mut_acyclic(
+        p: &mut Self::NodePtr,
+    ) -> Option<(&mut NodeInner<K, V, Self, SIZE>, Self::AcyclicGuard)>;
 }
 
 /// Sealed allocation capability for [`PtrMode`].
@@ -88,12 +133,25 @@ pub trait PtrAlloc<K: Ord + Clone, V: Clone, const SIZE: usize>:
     fn chunk_make_mut(p: &mut Self::ChunkPtr) -> &mut ChunkInner<K, V, SIZE>;
     fn new_node(v: NodeInner<K, V, Self, SIZE>) -> Self::NodePtr;
     fn node_make_mut(p: &mut Self::NodePtr) -> &mut NodeInner<K, V, Self, SIZE>;
+
+    /// # Safety
+    /// Same contract as [`PtrMode::chunk_get_mut_acyclic`].
+    unsafe fn chunk_make_mut_acyclic(
+        p: &mut Self::ChunkPtr,
+    ) -> (&mut ChunkInner<K, V, SIZE>, Self::AcyclicGuard);
+
+    /// # Safety
+    /// Same contract as [`PtrMode::node_get_mut_acyclic`].
+    unsafe fn node_make_mut_acyclic(
+        p: &mut Self::NodePtr,
+    ) -> (&mut NodeInner<K, V, Self, SIZE>, Self::AcyclicGuard);
 }
 
 impl<K: Ord + Clone, V: Clone, const SIZE: usize> PtrMode<K, V, SIZE> for ArcMode {
     type ChunkPtr = sync::Arc<ChunkInner<K, V, SIZE>>;
     type NodePtr = sync::Arc<NodeInner<K, V, Self, SIZE>>;
     type WeakNodePtr = sync::Weak<NodeInner<K, V, Self, SIZE>>;
+    type AcyclicGuard = ();
 
     #[cfg(feature = "pool")]
     const CHUNK_POOL_LOC: LocationId = location_id!();
@@ -106,8 +164,22 @@ impl<K: Ord + Clone, V: Clone, const SIZE: usize> PtrMode<K, V, SIZE> for ArcMod
     }
 
     #[inline]
+    unsafe fn chunk_get_mut_acyclic(
+        p: &mut Self::ChunkPtr,
+    ) -> Option<(&mut ChunkInner<K, V, SIZE>, ())> {
+        sync::Arc::get_mut(p).map(|inner| (inner, ()))
+    }
+
+    #[inline]
     fn node_get_mut(p: &mut Self::NodePtr) -> Option<&mut NodeInner<K, V, Self, SIZE>> {
         sync::Arc::get_mut(p)
+    }
+
+    #[inline]
+    unsafe fn node_get_mut_acyclic(
+        p: &mut Self::NodePtr,
+    ) -> Option<(&mut NodeInner<K, V, Self, SIZE>, ())> {
+        sync::Arc::get_mut(p).map(|inner| (inner, ()))
     }
 
     #[inline]
@@ -156,12 +228,27 @@ impl<K: Ord + Clone, V: Clone, const SIZE: usize> PtrAlloc<K, V, SIZE> for ArcMo
     fn node_make_mut(p: &mut Self::NodePtr) -> &mut NodeInner<K, V, Self, SIZE> {
         sync::Arc::make_mut(p)
     }
+
+    #[inline]
+    unsafe fn chunk_make_mut_acyclic(
+        p: &mut Self::ChunkPtr,
+    ) -> (&mut ChunkInner<K, V, SIZE>, ()) {
+        (sync::Arc::make_mut(p), ())
+    }
+
+    #[inline]
+    unsafe fn node_make_mut_acyclic(
+        p: &mut Self::NodePtr,
+    ) -> (&mut NodeInner<K, V, Self, SIZE>, ()) {
+        (sync::Arc::make_mut(p), ())
+    }
 }
 
 impl<K: Ord + Clone, V: Clone, const SIZE: usize> PtrMode<K, V, SIZE> for RcMode {
     type ChunkPtr = rc::Rc<ChunkInner<K, V, SIZE>>;
     type NodePtr = rc::Rc<NodeInner<K, V, Self, SIZE>>;
     type WeakNodePtr = rc::Weak<NodeInner<K, V, Self, SIZE>>;
+    type AcyclicGuard = ();
 
     #[cfg(feature = "pool")]
     const CHUNK_POOL_LOC: LocationId = location_id!();
@@ -174,8 +261,22 @@ impl<K: Ord + Clone, V: Clone, const SIZE: usize> PtrMode<K, V, SIZE> for RcMode
     }
 
     #[inline]
+    unsafe fn chunk_get_mut_acyclic(
+        p: &mut Self::ChunkPtr,
+    ) -> Option<(&mut ChunkInner<K, V, SIZE>, ())> {
+        rc::Rc::get_mut(p).map(|inner| (inner, ()))
+    }
+
+    #[inline]
     fn node_get_mut(p: &mut Self::NodePtr) -> Option<&mut NodeInner<K, V, Self, SIZE>> {
         rc::Rc::get_mut(p)
+    }
+
+    #[inline]
+    unsafe fn node_get_mut_acyclic(
+        p: &mut Self::NodePtr,
+    ) -> Option<(&mut NodeInner<K, V, Self, SIZE>, ())> {
+        rc::Rc::get_mut(p).map(|inner| (inner, ()))
     }
 
     #[inline]
@@ -224,6 +325,20 @@ impl<K: Ord + Clone, V: Clone, const SIZE: usize> PtrAlloc<K, V, SIZE> for RcMod
     fn node_make_mut(p: &mut Self::NodePtr) -> &mut NodeInner<K, V, Self, SIZE> {
         rc::Rc::make_mut(p)
     }
+
+    #[inline]
+    unsafe fn chunk_make_mut_acyclic(
+        p: &mut Self::ChunkPtr,
+    ) -> (&mut ChunkInner<K, V, SIZE>, ()) {
+        (rc::Rc::make_mut(p), ())
+    }
+
+    #[inline]
+    unsafe fn node_make_mut_acyclic(
+        p: &mut Self::NodePtr,
+    ) -> (&mut NodeInner<K, V, Self, SIZE>, ()) {
+        (rc::Rc::make_mut(p), ())
+    }
 }
 
 #[cfg(feature = "gc")]
@@ -235,6 +350,7 @@ where
     type ChunkPtr = trashpit::Gc<ChunkInner<K, V, SIZE>>;
     type NodePtr = trashpit::Gc<NodeInner<K, V, Self, SIZE>>;
     type WeakNodePtr = trashpit::WeakGc<NodeInner<K, V, Self, SIZE>>;
+    type AcyclicGuard = trashpit::AcyclicGuard;
 
     #[cfg(feature = "pool")]
     const CHUNK_POOL_LOC: LocationId = location_id!();
@@ -264,6 +380,13 @@ where
     #[inline]
     fn chunk_refresh_acyclic(p: &mut Self::ChunkPtr) {
         trashpit::Gc::refresh_acyclic(p);
+    }
+
+    #[inline]
+    unsafe fn chunk_get_mut_acyclic(
+        p: &mut Self::ChunkPtr,
+    ) -> Option<(&mut ChunkInner<K, V, SIZE>, trashpit::AcyclicGuard)> {
+        trashpit::Gc::get_mut_acyclic(p)
     }
 
     #[inline]
@@ -297,8 +420,25 @@ where
     }
 
     #[inline]
+    fn node_is_acyclic(p: &Self::NodePtr) -> bool {
+        trashpit::Gc::is_acyclic(p)
+    }
+
+    #[inline]
+    unsafe fn node_set_acyclic(p: &mut Self::NodePtr, acyclic: bool) {
+        trashpit::Gc::set_acyclic(p, acyclic);
+    }
+
+    #[inline]
     fn node_refresh_acyclic(p: &mut Self::NodePtr) {
         trashpit::Gc::refresh_acyclic(p);
+    }
+
+    #[inline]
+    unsafe fn node_get_mut_acyclic(
+        p: &mut Self::NodePtr,
+    ) -> Option<(&mut NodeInner<K, V, Self, SIZE>, trashpit::AcyclicGuard)> {
+        trashpit::Gc::get_mut_acyclic(p)
     }
 }
 
@@ -326,5 +466,19 @@ where
     #[inline]
     fn node_make_mut(p: &mut Self::NodePtr) -> &mut NodeInner<K, V, Self, SIZE> {
         trashpit::Gc::make_mut(p)
+    }
+
+    #[inline]
+    unsafe fn chunk_make_mut_acyclic(
+        p: &mut Self::ChunkPtr,
+    ) -> (&mut ChunkInner<K, V, SIZE>, trashpit::AcyclicGuard) {
+        trashpit::Gc::make_mut_acyclic(p)
+    }
+
+    #[inline]
+    unsafe fn node_make_mut_acyclic(
+        p: &mut Self::NodePtr,
+    ) -> (&mut NodeInner<K, V, Self, SIZE>, trashpit::AcyclicGuard) {
+        trashpit::Gc::make_mut_acyclic(p)
     }
 }

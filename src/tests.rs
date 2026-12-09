@@ -3399,4 +3399,125 @@ mod gc_tests {
             assert!(weak.upgrade().is_none());
         }
     }
+
+    #[test]
+    fn gc_update_cow_panic_after_cyclic_insert_still_clears_acyclic_and_collects() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        struct BombKey {
+            id: i32,
+            countdown: StdArc<AtomicUsize>,
+        }
+        impl Clone for BombKey {
+            fn clone(&self) -> Self {
+                Self {
+                    id: self.id,
+                    countdown: self.countdown.clone(),
+                }
+            }
+        }
+        impl Drop for BombKey {
+            fn drop(&mut self) {
+                let prev = self.countdown.load(AOrd::SeqCst);
+                if prev > 0
+                    && self
+                        .countdown
+                        .compare_exchange(prev, prev - 1, AOrd::SeqCst, AOrd::SeqCst)
+                        .is_ok()
+                    && prev == 1
+                {
+                    panic!("bomb key drop");
+                }
+            }
+        }
+        impl PartialEq for BombKey {
+            fn eq(&self, other: &Self) -> bool {
+                self.id == other.id
+            }
+        }
+        impl Eq for BombKey {}
+        impl PartialOrd for BombKey {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for BombKey {
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.id.cmp(&other.id)
+            }
+        }
+        unsafe impl Trace for BombKey {
+            const MAY_CYCLE: bool = false;
+            fn is_acyclic(&self) -> bool {
+                true
+            }
+            fn trace(&self, _visitor: &mut Visitor<'_>) -> TraceResult {
+                Ok(())
+            }
+        }
+
+        #[derive(Clone)]
+        enum V {
+            Int(#[allow(dead_code)] i32),
+            Cycle(
+                Gc<GcMutex<Option<GcMap<BombKey, V, 4>>>>,
+                #[allow(dead_code)] DropToken,
+            ),
+        }
+        unsafe impl Trace for V {
+            const MAY_CYCLE: bool = true;
+            fn is_acyclic(&self) -> bool {
+                match self {
+                    V::Int(_) => true,
+                    V::Cycle(g, _) => g.is_acyclic(),
+                }
+            }
+            fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+                match self {
+                    V::Int(_) => Ok(()),
+                    V::Cycle(g, _) => g.trace(visitor),
+                }
+            }
+        }
+
+        let live = StdArc::new(AtomicUsize::new(0));
+        let bomb = StdArc::new(AtomicUsize::new(0));
+        let inactive = StdArc::new(AtomicUsize::new(0));
+        let key = |id, flag: &StdArc<AtomicUsize>| BombKey {
+            id,
+            countdown: flag.clone(),
+        };
+
+        let weak = {
+            let mut m: GcMap<BombKey, V, 4> = GcMap::new();
+            for i in 0..40 {
+                let f = if i == 0 { &bomb } else { &inactive };
+                m.insert_cow(key(i, f), V::Int(i));
+            }
+            assert!(m.is_acyclic());
+
+            let slot = Gc::new(GcMutex::new(None));
+            // Drop #1 happens on chunk.keys[0] = k, then V::Cycle is stored in
+            // chunk.vals[0], then drop #2 panics in tn.mutated() replacing min_key!
+            bomb.store(2, AOrd::SeqCst);
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                m.insert_cow(
+                    key(0, &inactive),
+                    V::Cycle(slot.clone(), DropToken::new(&live)),
+                );
+            }));
+            assert!(res.is_err());
+            // V::Cycle is already in the map; every ancestor along the unwind
+            // path must have cleared ACYCLIC.
+            assert!(matches!(m.get(&key(0, &inactive)), Some(V::Cycle(_, _))));
+            assert!(!m.is_acyclic());
+            *slot.lock() = Some(m.clone());
+            m.downgrade()
+        };
+
+        assert!(live.load(AOrd::SeqCst) > 0);
+        trashpit::collect();
+        assert_eq!(live.load(AOrd::SeqCst), 0);
+        assert!(weak.upgrade().is_none());
+    }
 }

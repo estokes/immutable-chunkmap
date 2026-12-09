@@ -1,6 +1,6 @@
 #[cfg(feature = "gc")]
 use crate::ptr::GcMode;
-use crate::ptr::{PtrAlloc, PtrMode};
+use crate::ptr::{AcyclicGuardToken, PtrAlloc, PtrMode};
 use alloc::vec::Vec;
 use arrayvec::ArrayVec;
 use core::{
@@ -192,8 +192,16 @@ impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize> Drop
     fn drop(&mut self) {
         // an ordinary local: if `reset` unwinds, this drops what it did not reach
         let mut ptr = unsafe { ManuallyDrop::take(&mut self.0) };
-        if let Some(inner) = P::chunk_get_mut(&mut ptr) {
-            inner.reset();
+        let empty = {
+            if let Some((inner, guard)) = unsafe { P::chunk_get_mut_acyclic(&mut ptr) } {
+                inner.reset();
+                guard.keep_acyclic();
+                true
+            } else {
+                false
+            }
+        };
+        if empty {
             if let Some(mut t) = unsafe { insert_raw(Self(ManuallyDrop::new(ptr))) } {
                 unsafe { ManuallyDrop::drop(&mut t.0) };
                 mem::forget(t); // don't call ourselves recursively
@@ -304,13 +312,59 @@ impl<K: Ord + Clone, V: Clone, P: PtrAlloc<K, V, SIZE>, const SIZE: usize>
     pub(crate) fn singleton(k: K, v: V) -> Self {
         let acyclic = P::kv_is_acyclic(&k, &v);
         let mut t = Self::empty();
-        let inner = P::chunk_get_mut(&mut t.0).unwrap();
-        inner.keys.push(k);
-        inner.vals.push(v);
-        if acyclic {
-            unsafe { P::chunk_set_acyclic(&mut t.0, true) };
+        {
+            let (inner, guard) = unsafe { P::chunk_get_mut_acyclic(&mut t.0) }.unwrap();
+            inner.keys.push(k);
+            inner.vals.push(v);
+            if acyclic {
+                guard.keep_acyclic();
+            }
         }
         t
+    }
+
+    #[cfg(feature = "pool")]
+    fn empty_with_acyclic(acyclic: bool) -> Self {
+        let mut t: Self = try_take::<Self>()
+            .unwrap_or_else(|| Self(ManuallyDrop::new(P::new_chunk(ChunkInner::new()))));
+        unsafe { P::chunk_set_acyclic(&mut t.0, acyclic) };
+        t
+    }
+
+    #[cfg(feature = "pool")]
+    #[cold]
+    #[inline(never)]
+    fn clone_unique_acyclic(&mut self) {
+        let was = P::chunk_is_acyclic(&self.0);
+        let mut ni = Self::empty_with_acyclic(was);
+        {
+            let (inner, guard) = unsafe { P::chunk_get_mut_acyclic(&mut *ni.0) }.unwrap();
+            *inner = (**self.0).clone();
+            guard.keep_acyclic();
+        }
+        *self = ni;
+    }
+
+    #[cfg(feature = "pool")]
+    #[inline]
+    unsafe fn make_mut_acyclic(
+        &mut self,
+    ) -> (&mut ChunkInner<K, V, SIZE>, P::AcyclicGuard) {
+        match P::chunk_get_mut_acyclic(&mut *self.0).map(|(i, g)| (i as *mut _, g)) {
+            Some((i, g)) => (&mut *i, g),
+            None => {
+                self.clone_unique_acyclic();
+                P::chunk_get_mut_acyclic(&mut *self.0).unwrap()
+            }
+        }
+    }
+
+    #[cfg(not(feature = "pool"))]
+    #[inline]
+    unsafe fn make_mut_acyclic(
+        &mut self,
+    ) -> (&mut ChunkInner<K, V, SIZE>, P::AcyclicGuard) {
+        P::chunk_make_mut_acyclic(&mut self.0)
     }
 
     #[cfg(feature = "pool")]
@@ -318,7 +372,7 @@ impl<K: Ord + Clone, V: Clone, P: PtrAlloc<K, V, SIZE>, const SIZE: usize>
         match P::chunk_get_mut(&mut *self.0).map(|i| i as *mut _) {
             Some(i) => unsafe { &mut *i },
             None => {
-                let mut ni = Self::empty();
+                let mut ni = Self::empty_with_acyclic(false);
                 *P::chunk_get_mut(&mut *ni.0).unwrap() = (**self.0).clone();
                 *self = ni;
                 P::chunk_get_mut(&mut *self.0).unwrap()
@@ -333,10 +387,7 @@ impl<K: Ord + Clone, V: Clone, P: PtrAlloc<K, V, SIZE>, const SIZE: usize>
 
     #[cfg(feature = "pool")]
     pub(crate) fn empty() -> Self {
-        let mut t: Self = try_take::<Self>()
-            .unwrap_or_else(|| Self(ManuallyDrop::new(P::new_chunk(ChunkInner::new()))));
-        unsafe { P::chunk_set_acyclic(&mut t.0, true) };
-        t
+        Self::empty_with_acyclic(true)
     }
 
     #[cfg(not(feature = "pool"))]
@@ -622,23 +673,35 @@ impl<K: Ord + Clone, V: Clone, P: PtrAlloc<K, V, SIZE>, const SIZE: usize>
     {
         match self.slot(&q, leaf) {
             Loc::Here(i) => {
+                let res = f(q, d, Some((&self.keys[i], &self.vals[i])));
+                let was = P::chunk_is_acyclic(&self.0);
+                let ok =
+                    was && res.as_ref().map_or(true, |(k, v)| P::kv_is_acyclic(k, v));
                 let mut elts = Chunk::empty();
-                let inner = P::chunk_get_mut(&mut elts.0).unwrap();
-                inner.keys.extend(self.keys[0..i].iter().cloned());
-                inner.vals.extend(self.vals[0..i].iter().cloned());
-                if let Some((k, v)) = f(q, d, Some((&self.keys[i], &self.vals[i]))) {
-                    inner.keys.push(k);
-                    inner.vals.push(v);
+                {
+                    let (inner, guard) =
+                        unsafe { P::chunk_get_mut_acyclic(&mut elts.0) }.unwrap();
+                    inner.keys.extend(self.keys[0..i].iter().cloned());
+                    inner.vals.extend(self.vals[0..i].iter().cloned());
+                    if let Some((k, v)) = res {
+                        inner.keys.push(k);
+                        inner.vals.push(v);
+                    }
+                    if i + 1 < self.len() {
+                        inner
+                            .keys
+                            .extend(self.keys[i + 1..self.len()].iter().cloned());
+                        inner
+                            .vals
+                            .extend(self.vals[i + 1..self.len()].iter().cloned());
+                    }
+                    if ok {
+                        guard.keep_acyclic();
+                    }
                 }
-                if i + 1 < self.len() {
-                    inner
-                        .keys
-                        .extend(self.keys[i + 1..self.len()].iter().cloned());
-                    inner
-                        .vals
-                        .extend(self.vals[i + 1..self.len()].iter().cloned());
+                if !was {
+                    P::chunk_refresh_acyclic(&mut elts.0);
                 }
-                P::chunk_refresh_acyclic(&mut elts.0);
                 Update::Updated {
                     elts,
                     overflow: None,
@@ -657,16 +720,26 @@ impl<K: Ord + Clone, V: Clone, P: PtrAlloc<K, V, SIZE>, const SIZE: usize>
                     previous: None,
                 },
                 Some((k, v)) => {
+                    let was = P::chunk_is_acyclic(&self.0);
+                    let ok = was && P::kv_is_acyclic(&k, &v);
                     let mut elts = Chunk::empty();
-                    let inner = P::chunk_get_mut(&mut elts.0).unwrap();
                     let fits = min(self.len(), SIZE - 1);
-                    inner.keys.extend(self.keys[0..i].iter().cloned());
-                    inner.vals.extend(self.vals[0..i].iter().cloned());
-                    inner.keys.push(k);
-                    inner.vals.push(v);
-                    inner.keys.extend(self.keys[i..fits].iter().cloned());
-                    inner.vals.extend(self.vals[i..fits].iter().cloned());
-                    P::chunk_refresh_acyclic(&mut elts.0);
+                    {
+                        let (inner, guard) =
+                            unsafe { P::chunk_get_mut_acyclic(&mut elts.0) }.unwrap();
+                        inner.keys.extend(self.keys[0..i].iter().cloned());
+                        inner.vals.extend(self.vals[0..i].iter().cloned());
+                        inner.keys.push(k);
+                        inner.vals.push(v);
+                        inner.keys.extend(self.keys[i..fits].iter().cloned());
+                        inner.vals.extend(self.vals[i..fits].iter().cloned());
+                        if ok {
+                            guard.keep_acyclic();
+                        }
+                    }
+                    if !was {
+                        P::chunk_refresh_acyclic(&mut elts.0);
+                    }
                     Update::Updated {
                         elts,
                         overflow: self.keys[fits..]
@@ -697,13 +770,12 @@ impl<K: Ord + Clone, V: Clone, P: PtrAlloc<K, V, SIZE>, const SIZE: usize>
         match self.slot(&q, leaf) {
             Loc::Here(i) => match f(q, d, Some((&self.keys[i], &self.vals[i]))) {
                 Some((k, v)) => {
-                    let was = P::chunk_is_acyclic(&self.0);
-                    let kv_ok = was && P::kv_is_acyclic(&k, &v);
-                    let inner = self.make_mut();
+                    let kv_ok = P::kv_is_acyclic(&k, &v);
+                    let (inner, guard) = unsafe { self.make_mut_acyclic() };
                     inner.keys[i] = k;
                     let prev = mem::replace(&mut inner.vals[i], v);
                     if kv_ok {
-                        unsafe { P::chunk_set_acyclic(&mut self.0, true) };
+                        guard.keep_acyclic();
                     }
                     MutUpdate::Updated {
                         overflow: None,
@@ -711,13 +783,10 @@ impl<K: Ord + Clone, V: Clone, P: PtrAlloc<K, V, SIZE>, const SIZE: usize>
                     }
                 }
                 None => {
-                    let was = P::chunk_is_acyclic(&self.0);
-                    let inner = self.make_mut();
+                    let (inner, guard) = unsafe { self.make_mut_acyclic() };
                     inner.keys.remove(i);
                     let prev = inner.vals.remove(i);
-                    if was {
-                        unsafe { P::chunk_set_acyclic(&mut self.0, true) };
-                    }
+                    guard.keep_acyclic();
                     MutUpdate::Updated {
                         overflow: None,
                         previous: Some(prev),
@@ -730,9 +799,8 @@ impl<K: Ord + Clone, V: Clone, P: PtrAlloc<K, V, SIZE>, const SIZE: usize>
                     previous: None,
                 },
                 Some((k, v)) => {
-                    let was = P::chunk_is_acyclic(&self.0);
-                    let kv_ok = was && P::kv_is_acyclic(&k, &v);
-                    let inner = self.make_mut();
+                    let kv_ok = P::kv_is_acyclic(&k, &v);
+                    let (inner, guard) = unsafe { self.make_mut_acyclic() };
                     let overflow = if inner.keys.len() == SIZE {
                         let (ok, ov) =
                             (inner.keys.pop().unwrap(), inner.vals.pop().unwrap());
@@ -745,7 +813,7 @@ impl<K: Ord + Clone, V: Clone, P: PtrAlloc<K, V, SIZE>, const SIZE: usize>
                         None
                     };
                     if kv_ok {
-                        unsafe { P::chunk_set_acyclic(&mut self.0, true) };
+                        guard.keep_acyclic();
                     }
                     MutUpdate::Updated {
                         overflow,
@@ -789,22 +857,25 @@ impl<K: Ord + Clone, V: Clone, P: PtrAlloc<K, V, SIZE>, const SIZE: usize>
             return elts;
         }
         let was = P::chunk_is_acyclic(&self.0);
-        let t = P::chunk_get_mut(&mut elts.0).unwrap();
-        if i == 0 {
-            t.keys.extend(self.keys[1..self.len()].iter().cloned());
-            t.vals.extend(self.vals[1..self.len()].iter().cloned());
-        } else if i == self.keys.len() - 1 {
-            t.keys.extend(self.keys[0..self.len() - 1].iter().cloned());
-            t.vals.extend(self.vals[0..self.len() - 1].iter().cloned());
-        } else {
-            t.keys.extend(self.keys[0..i].iter().cloned());
-            t.keys.extend(self.keys[i + 1..self.len()].iter().cloned());
-            t.vals.extend(self.vals[0..i].iter().cloned());
-            t.vals.extend(self.vals[i + 1..self.len()].iter().cloned());
+        {
+            let (t, guard) = unsafe { P::chunk_get_mut_acyclic(&mut elts.0) }.unwrap();
+            if i == 0 {
+                t.keys.extend(self.keys[1..self.len()].iter().cloned());
+                t.vals.extend(self.vals[1..self.len()].iter().cloned());
+            } else if i == self.keys.len() - 1 {
+                t.keys.extend(self.keys[0..self.len() - 1].iter().cloned());
+                t.vals.extend(self.vals[0..self.len() - 1].iter().cloned());
+            } else {
+                t.keys.extend(self.keys[0..i].iter().cloned());
+                t.keys.extend(self.keys[i + 1..self.len()].iter().cloned());
+                t.vals.extend(self.vals[0..i].iter().cloned());
+                t.vals.extend(self.vals[i + 1..self.len()].iter().cloned());
+            }
+            if was {
+                guard.keep_acyclic();
+            }
         }
-        if was {
-            unsafe { P::chunk_set_acyclic(&mut elts.0, true) };
-        } else {
+        if !was {
             P::chunk_refresh_acyclic(&mut elts.0);
         }
         elts
@@ -814,13 +885,10 @@ impl<K: Ord + Clone, V: Clone, P: PtrAlloc<K, V, SIZE>, const SIZE: usize>
         if i >= self.len() {
             panic!("remove_elt_at_mut: out of bounds")
         } else {
-            let was = P::chunk_is_acyclic(&self.0);
-            let inner = self.make_mut();
+            let (inner, guard) = unsafe { self.make_mut_acyclic() };
             let k = inner.keys.remove(i);
             let v = inner.vals.remove(i);
-            if was {
-                unsafe { P::chunk_set_acyclic(&mut self.0, true) };
-            }
+            guard.keep_acyclic();
             (k, v)
         }
     }
@@ -881,6 +949,11 @@ impl<K: Ord + Clone, V: Clone, P: PtrMode<K, V, SIZE>, const SIZE: usize>
 
     pub(crate) fn len(&self) -> usize {
         self.keys.len()
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_acyclic_fast(&self) -> bool {
+        P::chunk_is_acyclic(&self.0)
     }
 
     pub(crate) fn key(&self, i: usize) -> &K {
